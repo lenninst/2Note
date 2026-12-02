@@ -182,6 +182,15 @@ pub enum Body {
         #[serde(default)]
         members: Vec<u64>,
     },
+    /// Documento Markdown integrado en el lienzo, inspirado en Figma Specs.
+    Spec {
+        pos: [f32; 2],
+        size: [f32; 2],
+        title: String,
+        markdown: String,
+        #[serde(default)]
+        vim_mode: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -220,6 +229,10 @@ impl Element {
         matches!(self.body, Body::Artistic { .. })
     }
 
+    pub fn is_spec(&self) -> bool {
+        matches!(self.body, Body::Spec { .. })
+    }
+
     /// Elementos que se editan escribiendo (texto normal y artístico).
     pub fn is_editable(&self) -> bool {
         self.is_text() || self.is_artistic()
@@ -243,6 +256,7 @@ impl Element {
             Body::Section { rect, .. } => {
                 Rect::from_min_size(p([rect[0], rect[1]]), vec2(rect[2], rect[3]))
             }
+            Body::Spec { pos, size, .. } => Rect::from_min_size(p(*pos), vec2(size[0], size[1])),
             Body::Image { pos, size, .. } => Rect::from_min_size(p(*pos), vec2(size[0], size[1])),
             Body::Ink { points, width, .. } => {
                 let r = Rect::from_points(&points.iter().map(|q| p(*q)).collect::<Vec<_>>());
@@ -255,9 +269,10 @@ impl Element {
     pub fn translate(&mut self, d: Vec2) {
         let mv = |q: &mut [f32; 2]| *q = [q[0] + d.x, q[1] + d.y];
         match &mut self.body {
-            Body::Text { pos, .. } | Body::Image { pos, .. } | Body::Artistic { pos, .. } => {
-                mv(pos)
-            }
+            Body::Text { pos, .. }
+            | Body::Image { pos, .. }
+            | Body::Artistic { pos, .. }
+            | Body::Spec { pos, .. } => mv(pos),
             Body::Section { rect, .. } => {
                 rect[0] += d.x;
                 rect[1] += d.y;
@@ -310,6 +325,10 @@ impl Element {
                     to.height().max(80.0),
                 ];
             }
+            Body::Spec { pos, size, .. } => {
+                *pos = [to.min.x, to.min.y];
+                *size = [to.width().max(280.0), to.height().max(220.0)];
+            }
             Body::Ink { points, .. } => points.iter_mut().for_each(map),
             Body::Shape(s) => {
                 map(&mut s.a);
@@ -325,9 +344,9 @@ impl Element {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Background {
-    #[default]
     None,
     Lines,
+    #[default]
     Dots,
     Grid,
 }
@@ -376,7 +395,7 @@ impl Page {
         Self {
             title: String::new(),
             elements: Vec::new(),
-            background: Background::None,
+            background: Background::Dots,
             modified: now_ts(),
             blocks: Vec::new(),
             strokes: Vec::new(),
@@ -428,6 +447,7 @@ impl Page {
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.elements.iter().filter_map(|e| match &e.body {
             Body::Text { text, .. } | Body::Artistic { text, .. } => Some(text.as_str()),
+            Body::Spec { markdown, .. } => Some(markdown.as_str()),
             _ => None,
         })
     }

@@ -15,6 +15,10 @@ use eframe::egui::{
     self, emath::TSTransform, pos2, vec2, Color32, CursorIcon, Key, Margin, Modifiers, Pos2, Rect,
     Response, RichText, Sense, Vec2,
 };
+use pulldown_cmark::{
+    Event as MdEvent, HeadingLevel, Options as MdOptions, Parser as MdParser, Tag as MdTag,
+    TagEnd as MdTagEnd,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -35,6 +39,7 @@ pub enum Tool {
     /// Texto artístico (Affinity): se arrastra para fijar el tamaño de la letra.
     Artistic,
     Section,
+    Spec,
     Eraser,
 }
 
@@ -62,7 +67,7 @@ impl Tool {
 }
 
 /// (herramienta, icono, atajos, descripción) en el orden de la paleta.
-const TOOLS: [(Tool, Icon, &str, &str); 13] = [
+const TOOLS: [(Tool, Icon, &str, &str); 14] = [
     (Tool::Select, Icon::Cursor, "1", "Selección — V o 1"),
     (Tool::Hand, Icon::Hand, "H", "Mano: mover la hoja — H (o Espacio + arrastrar)"),
     (Tool::Rect, Icon::Rect, "2", "Rectángulo — R o 2"),
@@ -80,6 +85,7 @@ const TOOLS: [(Tool, Icon, &str, &str); 13] = [
         "Texto artístico — Shift+T\nArrastra hacia abajo para fijar el tamaño de la letra; un clic usa el último tamaño",
     ),
     (Tool::Section, Icon::Section, "⇧S", "Sección — arrastra para crear un marco; los elementos dentro quedan asociados"),
+    (Tool::Spec, Icon::Spec, "⇧D", "Spec — crea un documento Markdown en el lienzo"),
     (Tool::Eraser, Icon::Eraser, "0", "Borrador — E o 0"),
 ];
 
@@ -254,6 +260,10 @@ pub struct CanvasState {
     pub art_bold: bool,
     pub section_title: String,
     pub section_color: [u8; 4],
+    pub editing_spec: Option<u64>,
+    spec_edit_checkpointed: bool,
+    spec_focus_pending: bool,
+    spec_vim_insert: bool,
     views: HashMap<u64, TextView>,
     /// Casillas visibles: (rect en página, id del texto, índice crudo, marcada).
     boxes: Vec<(Rect, u64, usize, bool)>,
@@ -292,6 +302,10 @@ impl Default for CanvasState {
             art_bold: false,
             section_title: "Sección".into(),
             section_color: [30, 102, 245, 255],
+            editing_spec: None,
+            spec_edit_checkpointed: false,
+            spec_focus_pending: false,
+            spec_vim_insert: false,
             views: HashMap::new(),
             boxes: Vec::new(),
             origin: Pos2::ZERO,
@@ -403,6 +417,387 @@ fn artistic_job(text: &str, size: f32, color: Color32, bold: bool) -> egui::text
     )
 }
 
+fn spec_format(
+    size: f32,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    quote: bool,
+    link: bool,
+) -> egui::TextFormat {
+    let family = if code {
+        egui::FontFamily::Monospace
+    } else if bold {
+        egui::FontFamily::Name("tn-b".into())
+    } else {
+        egui::FontFamily::Name("tn".into())
+    };
+    egui::TextFormat {
+        font_id: egui::FontId::new(size, family),
+        color: if link {
+            ACCENT
+        } else if quote {
+            SECONDARY
+        } else {
+            LABEL
+        },
+        italics: italic,
+        underline: if link {
+            egui::Stroke::new(1.0, ACCENT)
+        } else {
+            egui::Stroke::NONE
+        },
+        background: if code {
+            theme::FIELD
+        } else {
+            Color32::TRANSPARENT
+        },
+        ..Default::default()
+    }
+}
+
+/// Convierte CommonMark en estilos tipográficos del documento dentro del lienzo.
+fn spec_job(markdown: &str, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(100.0);
+    let mut heading = 0.0_f32;
+    let mut bold = 0_u8;
+    let mut italic = 0_u8;
+    let mut code = false;
+    let mut quote = 0_u8;
+    let mut link = 0_u8;
+    let mut list_numbers: Vec<Option<u64>> = Vec::new();
+    let mut item_number = 0_u64;
+    let base = 14.0;
+    let append = |job: &mut egui::text::LayoutJob,
+                  text: &str,
+                  heading: f32,
+                  bold: u8,
+                  italic: u8,
+                  code: bool,
+                  quote: u8,
+                  link: u8| {
+        let size = if heading > 0.0 {
+            heading
+        } else if code {
+            12.5
+        } else {
+            base
+        };
+        job.append(
+            text,
+            0.0,
+            spec_format(
+                size,
+                bold > 0 || heading > 0.0,
+                italic > 0,
+                code,
+                quote > 0,
+                link > 0,
+            ),
+        );
+    };
+    let mut opts = MdOptions::empty();
+    opts.insert(
+        MdOptions::ENABLE_TABLES
+            | MdOptions::ENABLE_STRIKETHROUGH
+            | MdOptions::ENABLE_TASKLISTS
+            | MdOptions::ENABLE_GFM,
+    );
+    for event in MdParser::new_ext(markdown, opts) {
+        match event {
+            MdEvent::Start(tag) => match tag {
+                MdTag::Paragraph => {
+                    if !job.text.is_empty() && !job.text.ends_with('\n') {
+                        append(&mut job, "\n\n", heading, bold, italic, code, quote, link);
+                    }
+                }
+                MdTag::Heading { level, .. } => {
+                    if !job.text.is_empty() && !job.text.ends_with('\n') {
+                        append(&mut job, "\n\n", heading, bold, italic, code, quote, link);
+                    }
+                    heading = match level {
+                        HeadingLevel::H1 => 26.0,
+                        HeadingLevel::H2 => 21.0,
+                        HeadingLevel::H3 => 17.0,
+                        _ => 15.0,
+                    };
+                }
+                MdTag::Strong => bold += 1,
+                MdTag::Emphasis => italic += 1,
+                MdTag::BlockQuote(_) => quote += 1,
+                MdTag::Link { .. } => link += 1,
+                MdTag::CodeBlock(_) => {
+                    code = true;
+                    append(&mut job, "\n", heading, bold, italic, code, quote, link);
+                }
+                MdTag::List(start) => {
+                    list_numbers.push(start);
+                    item_number = start.unwrap_or(0);
+                }
+                MdTag::Item => {
+                    let marker = if list_numbers.last().is_some_and(Option::is_some) {
+                        item_number += 1;
+                        format!("{item_number}.  ")
+                    } else {
+                        "•  ".into()
+                    };
+                    append(&mut job, &marker, heading, bold, italic, code, quote, link);
+                }
+                MdTag::TableCell => {
+                    if !job.text.is_empty() && !job.text.ends_with('\n') {
+                        append(&mut job, "  ·  ", heading, bold, italic, code, quote, link);
+                    }
+                }
+                _ => {}
+            },
+            MdEvent::End(tag) => match tag {
+                MdTagEnd::Paragraph | MdTagEnd::Item => {
+                    append(&mut job, "\n", heading, bold, italic, code, quote, link)
+                }
+                MdTagEnd::Heading(_) => {
+                    heading = 0.0;
+                    append(&mut job, "\n\n", heading, bold, italic, code, quote, link);
+                }
+                MdTagEnd::Strong => bold = bold.saturating_sub(1),
+                MdTagEnd::Emphasis => italic = italic.saturating_sub(1),
+                MdTagEnd::BlockQuote(_) => quote = quote.saturating_sub(1),
+                MdTagEnd::Link => link = link.saturating_sub(1),
+                MdTagEnd::CodeBlock => {
+                    code = false;
+                    append(&mut job, "\n", heading, bold, italic, code, quote, link);
+                }
+                MdTagEnd::List(_) => {
+                    list_numbers.pop();
+                }
+                _ => {}
+            },
+            MdEvent::Text(text) => {
+                append(&mut job, &text, heading, bold, italic, code, quote, link)
+            }
+            MdEvent::Code(text) => {
+                append(&mut job, &text, heading, bold, italic, true, quote, link)
+            }
+            MdEvent::SoftBreak => append(&mut job, " ", heading, bold, italic, code, quote, link),
+            MdEvent::HardBreak => append(&mut job, "\n", heading, bold, italic, code, quote, link),
+            MdEvent::Rule => append(
+                &mut job,
+                "\n────────────────────\n",
+                heading,
+                bold,
+                italic,
+                code,
+                quote,
+                link,
+            ),
+            MdEvent::TaskListMarker(done) => append(
+                &mut job,
+                if done { "☑  " } else { "☐  " },
+                heading,
+                bold,
+                italic,
+                code,
+                quote,
+                link,
+            ),
+            MdEvent::Html(text) | MdEvent::InlineHtml(text) => {
+                append(&mut job, &text, heading, bold, italic, code, quote, link)
+            }
+            _ => {}
+        }
+    }
+    job
+}
+
+/// Layout del editor WYSIWYG. Conserva un carácter por cada carácter de origen para mantener
+/// correctamente el cursor de egui, mientras los delimitadores Markdown se vuelven casi invisibles.
+fn spec_edit_job(markdown: &str, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(120.0);
+    let mut fenced = false;
+    for raw_line in markdown.split_inclusive('\n') {
+        let (line, newline) = raw_line
+            .strip_suffix('\n')
+            .map_or((raw_line, ""), |s| (s, "\n"));
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            let f = spec_format(0.1, false, false, false, false, false);
+            job.append(line, 0.0, f);
+            fenced = !fenced;
+        } else {
+            let mut start = 0;
+            let mut heading = 0.0;
+            let mut quote = false;
+            let mut code_line = fenced;
+            if !fenced {
+                let hashes = line.chars().take_while(|c| *c == '#').count();
+                if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+                    start = hashes + 1;
+                    heading = match hashes {
+                        1 => 26.0,
+                        2 => 21.0,
+                        3 => 17.0,
+                        _ => 15.0,
+                    };
+                    job.append(
+                        &line[..start],
+                        0.0,
+                        spec_format(0.1, false, false, false, false, false),
+                    );
+                } else if line.starts_with("> ") {
+                    start = 2;
+                    quote = true;
+                    job.append(
+                        "│ ",
+                        0.0,
+                        spec_format(14.0, false, false, false, true, false),
+                    );
+                } else if ["- [ ] ", "- [x] ", "- [X] "]
+                    .iter()
+                    .any(|p| line.starts_with(p))
+                {
+                    start = 6;
+                    let checked = line.starts_with("- [x] ") || line.starts_with("- [X] ");
+                    job.append(
+                        if checked { "☑     " } else { "☐     " },
+                        0.0,
+                        spec_format(14.0, false, false, false, false, false),
+                    );
+                } else if ["- ", "+ ", "* "].iter().any(|p| line.starts_with(p)) {
+                    start = 2;
+                    job.append(
+                        "• ",
+                        0.0,
+                        spec_format(14.0, true, false, false, false, false),
+                    );
+                }
+            }
+            code_line |= fenced;
+            append_spec_inline(&mut job, &line[start..], heading, quote, code_line);
+        }
+        if !newline.is_empty() {
+            job.append(
+                newline,
+                0.0,
+                spec_format(
+                    if fenced { 12.5 } else { 14.0 },
+                    false,
+                    false,
+                    fenced,
+                    false,
+                    false,
+                ),
+            );
+        }
+    }
+    job
+}
+
+fn append_spec_inline(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    heading: f32,
+    quote: bool,
+    code_line: bool,
+) {
+    let mut bold = false;
+    let mut italic = false;
+    let mut strike = false;
+    let mut inline_code = code_line;
+    let mut at = 0;
+    while at < text.len() {
+        if text[at..].starts_with('[') {
+            if let Some(close_label) = text[at + 1..].find("](") {
+                let label_start = at + 1;
+                let label_end = label_start + close_label;
+                if let Some(close_url) = text[label_end + 2..].find(')') {
+                    let end = label_end + 2 + close_url + 1;
+                    job.append(
+                        "[",
+                        0.0,
+                        spec_format(0.1, false, false, false, false, false),
+                    );
+                    job.append(
+                        &text[label_start..label_end],
+                        0.0,
+                        spec_format(heading.max(14.0), true, false, false, quote, true),
+                    );
+                    job.append(
+                        &text[label_end..end],
+                        0.0,
+                        spec_format(0.1, false, false, false, false, false),
+                    );
+                    at = end;
+                    continue;
+                }
+            }
+        }
+        let marker = ["**", "__", "~~", "`", "*", "_"]
+            .into_iter()
+            .find(|m| text[at..].starts_with(m));
+        if let Some(marker) = marker {
+            job.append(
+                marker,
+                0.0,
+                spec_format(0.1, false, false, false, false, false),
+            );
+            match marker {
+                "**" | "__" => bold = !bold,
+                "~~" => strike = !strike,
+                "`" => inline_code = !inline_code,
+                _ => italic = !italic,
+            }
+            at += marker.len();
+        } else {
+            let next = ["**", "__", "~~", "`", "*", "_"]
+                .into_iter()
+                .filter_map(|m| text[at..].find(m).map(|n| at + n))
+                .min()
+                .unwrap_or(text.len());
+            let mut f = spec_format(
+                if heading > 0.0 {
+                    heading
+                } else if inline_code {
+                    12.5
+                } else {
+                    14.0
+                },
+                bold || heading > 0.0,
+                italic,
+                inline_code,
+                quote,
+                false,
+            );
+            if strike {
+                f.strikethrough = egui::Stroke::new(1.0, f.color);
+            }
+            job.append(&text[at..next], 0.0, f);
+            at = next;
+        }
+    }
+}
+
+fn spec_source_id(id: u64) -> egui::Id {
+    egui::Id::unique(("spec_markdown_source", id))
+}
+
+fn spec_cursor(ctx: &egui::Context, id: egui::Id) -> usize {
+    egui::text_edit::TextEditState::load(ctx, id)
+        .and_then(|s| s.cursor.char_range())
+        .and_then(|r| r.single())
+        .map_or(0, |c| c.index.0)
+}
+
+fn set_spec_cursor(ctx: &egui::Context, id: egui::Id, index: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text_selection::CCursorRange::one(
+            egui::text::CCursor::new(index),
+        )));
+    state.store(ctx, id);
+}
+
 fn random_seed(id: u64) -> u32 {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -437,7 +832,7 @@ fn ink_hit(points: &[[f32; 2]], width: f32, p: Pos2, tol: f32) -> bool {
 fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
     match &e.body {
         Body::Section { .. } => e.bbox(h).contains(p),
-        Body::Text { .. } | Body::Image { .. } | Body::Artistic { .. } => {
+        Body::Text { .. } | Body::Image { .. } | Body::Artistic { .. } | Body::Spec { .. } => {
             e.bbox(h).expand(2.0).contains(p)
         }
         Body::Ink { points, width, .. } => ink_hit(points, *width, p, tol),
@@ -473,7 +868,9 @@ fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
             all.into_iter()
                 .filter(|(hd, _)| match &e.body {
                     Body::Text { .. } => matches!(hd, Handle::E | Handle::W),
-                    Body::Image { .. } | Body::Artistic { .. } => hd.is_corner(),
+                    Body::Image { .. } | Body::Artistic { .. } | Body::Spec { .. } => {
+                        hd.is_corner()
+                    }
                     _ => true,
                 })
                 .collect()
@@ -934,6 +1331,47 @@ impl TwoNote {
         }
     }
 
+    fn create_spec(&mut self, at: Pos2) {
+        self.checkpoint();
+        let id = self.new_id();
+        self.page_mut().elements.push(Element {
+            id,
+            body: Body::Spec {
+                pos: [at.x, at.y],
+                size: [520.0, 620.0],
+                title: "New spec".into(),
+                markdown: "# Overview\n\nCapture the context and decisions for this work.\n\n## Goals\n\n- What are we trying to achieve?\n- Who is this for?\n\n## Open questions\n\n- What still needs to be decided?\n".into(),
+                vim_mode: false,
+            },
+        });
+        self.cv.selection = vec![id];
+        self.cv.editing_spec = Some(id);
+        self.cv.spec_edit_checkpointed = false;
+        self.cv.spec_focus_pending = true;
+        self.dirty = true;
+        if !self.cv.locked {
+            self.cv.tool = Tool::Select;
+        }
+    }
+
+    pub fn insert_spec_document(&mut self, title: String, markdown: String, at: Pos2) {
+        self.checkpoint();
+        let id = self.new_id();
+        self.page_mut().elements.push(Element {
+            id,
+            body: Body::Spec {
+                pos: [at.x, at.y],
+                size: [520.0, 620.0],
+                title,
+                markdown,
+                vim_mode: false,
+            },
+        });
+        self.cv.selection = vec![id];
+        self.cv.tool = Tool::Select;
+        self.dirty = true;
+    }
+
     /// Texto artístico de la selección (o el último editado) cuyo estilo muestra el panel.
     fn artistic_target(&self) -> Option<u64> {
         let is_art = |id: u64| {
@@ -1384,6 +1822,57 @@ impl TwoNote {
                             },
                         );
                     }
+                    Body::Spec {
+                        pos,
+                        size,
+                        title,
+                        markdown,
+                        ..
+                    } => {
+                        let r =
+                            ts * Rect::from_min_size(pos2(pos[0], pos[1]), vec2(size[0], size[1]));
+                        painter.rect_filled(
+                            r.translate(vec2(0.0, 5.0 * z)),
+                            12.0 * z,
+                            Color32::from_black_alpha(18),
+                        );
+                        painter.rect_filled(r, 12.0 * z, Color32::WHITE);
+                        painter.rect_stroke(
+                            r,
+                            12.0 * z,
+                            egui::Stroke::new(1.0, SEPARATOR),
+                            egui::StrokeKind::Inside,
+                        );
+                        let title_rect = Rect::from_min_size(
+                            r.min + vec2(22.0 * z, 16.0 * z),
+                            vec2(r.width() - 44.0 * z, 32.0 * z),
+                        );
+                        painter.text(
+                            title_rect.left_top(),
+                            egui::Align2::LEFT_TOP,
+                            title,
+                            font(20.0 * z, W::Semibold),
+                            LABEL,
+                        );
+                        painter.hline(
+                            (r.left() + 20.0 * z)..=(r.right() - 20.0 * z),
+                            r.top() + 58.0 * z,
+                            egui::Stroke::new(1.0, SEPARATOR),
+                        );
+                        if cv.editing_spec != Some(e.id) {
+                            let job = spec_job(markdown, (r.width() - 44.0 * z).max(80.0));
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            let doc_clip = Rect::from_min_max(
+                                r.min + vec2(18.0 * z, 66.0 * z),
+                                r.max - vec2(12.0 * z, 12.0 * z),
+                            );
+                            painter.with_clip_rect(doc_clip).galley(
+                                r.min + vec2(22.0 * z, 74.0 * z),
+                                galley,
+                                LABEL,
+                            );
+                        }
+                    }
                     Body::Ink {
                         points,
                         color,
@@ -1396,6 +1885,7 @@ impl TwoNote {
         }
 
         self.text_editor(ui, &ctx, size);
+        self.spec_editor(&ctx);
         self.paint_overlays_canvas(&painter, &ctx, &bg);
     }
 
@@ -1406,6 +1896,257 @@ impl TwoNote {
             .filter(|e| e.is_editable())
             .map(|e| e.id)
             .find(|id| self.focus_block == Some(*id) || ctx.memory(|m| m.has_focus(te_id(*id))))
+    }
+
+    fn spec_editor(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.cv.editing_spec else {
+            return;
+        };
+        let Some(Element {
+            body:
+                Body::Spec {
+                    pos,
+                    size,
+                    title,
+                    markdown,
+                    vim_mode,
+                },
+            ..
+        }) = self.page().elements.iter().find(|e| e.id == id)
+        else {
+            self.cv.editing_spec = None;
+            return;
+        };
+        let (at, screen_size, mut title, mut markdown, mut vim_mode) = (
+            self.cv.ts() * pos2(pos[0], pos[1]),
+            vec2(size[0] * self.cv.zoom, size[1] * self.cv.zoom),
+            title.clone(),
+            markdown.clone(),
+            *vim_mode,
+        );
+        let vim_text_changed = self.handle_spec_vim(ctx, id, &mut markdown, vim_mode);
+        let (mut close, mut title_changed, mut source_changed, mut settings_changed) =
+            (false, false, false, false);
+        let mut focus = self.cv.spec_focus_pending;
+        let width = (screen_size.x - 36.0).max(280.0);
+        let height = (screen_size.y - 145.0).max(100.0);
+        let source_id = spec_source_id(id);
+        egui::Area::new(egui::Id::unique(("spec_editor", id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at + vec2(18.0 * self.cv.zoom, 10.0 * self.cv.zoom))
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    title_changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut title)
+                                .font(font(18.0, W::Semibold))
+                                .frame(egui::Frame::NONE)
+                                .hint_text("Título del documento"),
+                        )
+                        .changed();
+                    if vim_mode {
+                        ui.label(
+                            RichText::new(if self.cv.spec_vim_insert {
+                                "INSERT"
+                            } else {
+                                "NORMAL"
+                            })
+                            .font(font(10.0, W::Semibold))
+                            .color(ACCENT),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.button("Cerrar").clicked();
+                    });
+                });
+                ui.collapsing("Ajustes", |ui| {
+                    settings_changed = ui.checkbox(&mut vim_mode, "Vim mode").changed();
+                    if vim_mode {
+                        ui.label(
+                            RichText::new(
+                                "Normal: h j k l · i/a/o: insertar · x: borrar · Esc: normal",
+                            )
+                            .font(font(10.5, W::Regular))
+                            .color(TERTIARY),
+                        );
+                    }
+                });
+                ui.separator();
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                    ui.fonts_mut(|fonts| fonts.layout_job(spec_edit_job(text.as_str(), wrap_width)))
+                };
+                let response = ui.add_sized(
+                    vec2(width, height),
+                    egui::TextEdit::multiline(&mut markdown)
+                        .id(source_id)
+                        .font(font(14.0, W::Regular))
+                        .text_color(LABEL)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(width)
+                        .desired_rows(20)
+                        .layouter(&mut layouter),
+                );
+                source_changed = response.changed();
+                if focus {
+                    response.request_focus();
+                    focus = false;
+                }
+            });
+        self.cv.spec_focus_pending = focus;
+        if settings_changed {
+            self.cv.spec_vim_insert = false;
+        }
+        let changed = title_changed || source_changed || settings_changed || vim_text_changed;
+        if changed {
+            if !self.cv.spec_edit_checkpointed {
+                self.checkpoint();
+                self.cv.spec_edit_checkpointed = true;
+            }
+            if let Some(Element {
+                body:
+                    Body::Spec {
+                        title: t,
+                        markdown: m,
+                        vim_mode: v,
+                        ..
+                    },
+                ..
+            }) = self.page_mut().get_mut(id)
+            {
+                *t = title;
+                *m = markdown;
+                *v = vim_mode;
+                self.dirty = true;
+            }
+        }
+        if close || (!vim_mode && ctx.input(|i| i.key_pressed(Key::Escape))) {
+            self.cv.editing_spec = None;
+            self.cv.spec_edit_checkpointed = false;
+            self.cv.spec_focus_pending = false;
+            self.cv.spec_vim_insert = false;
+            self.cv.selection = vec![id];
+        }
+    }
+
+    fn handle_spec_vim(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        text: &mut String,
+        enabled: bool,
+    ) -> bool {
+        if !enabled {
+            self.cv.spec_vim_insert = false;
+            return false;
+        }
+        let text_id = spec_source_id(id);
+        if !ctx.memory(|m| m.has_focus(text_id)) {
+            return false;
+        }
+        if self.cv.spec_vim_insert {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.cv.spec_vim_insert = false;
+                return false;
+            }
+            return false;
+        }
+        let command = ctx.input_mut(|i| {
+            [
+                Key::I,
+                Key::A,
+                Key::H,
+                Key::J,
+                Key::K,
+                Key::L,
+                Key::X,
+                Key::O,
+            ]
+            .into_iter()
+            .find(|key| i.consume_key(Modifiers::NONE, *key))
+        });
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+        });
+        let Some(key) = command else {
+            return false;
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let cursor = spec_cursor(ctx, text_id).min(chars.len());
+        let mut next = cursor;
+        let mut changed = false;
+        match key {
+            Key::I => self.cv.spec_vim_insert = true,
+            Key::A => {
+                next = (cursor + 1).min(chars.len());
+                self.cv.spec_vim_insert = true;
+            }
+            Key::H => next = cursor.saturating_sub(1),
+            Key::L => next = (cursor + 1).min(chars.len().saturating_sub(1)),
+            Key::J | Key::K => {
+                let line_start = chars[..cursor]
+                    .iter()
+                    .rposition(|c| *c == '\n')
+                    .map_or(0, |p| p + 1);
+                let col = cursor - line_start;
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(
+                        chars
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, c)| (*c == '\n').then_some(i + 1)),
+                    )
+                    .collect();
+                let line = starts
+                    .partition_point(|s| *s <= line_start)
+                    .saturating_sub(1);
+                let target_line = if key == Key::J {
+                    (line + 1).min(starts.len().saturating_sub(1))
+                } else {
+                    line.saturating_sub(1)
+                };
+                let end = chars[starts[target_line]..]
+                    .iter()
+                    .position(|c| *c == '\n')
+                    .map_or(chars.len(), |n| starts[target_line] + n);
+                next = (starts[target_line] + col)
+                    .min(end.saturating_sub(usize::from(end > starts[target_line])));
+            }
+            Key::X if cursor < chars.len() => {
+                let mut c = chars;
+                c.remove(cursor);
+                *text = c.into_iter().collect();
+                changed = true;
+                next = cursor.min(text.chars().count().saturating_sub(1));
+            }
+            Key::O => {
+                let end = chars[cursor..]
+                    .iter()
+                    .position(|c| *c == '\n')
+                    .map_or(chars.len(), |n| cursor + n);
+                let mut c = chars;
+                c.insert(end, '\n');
+                *text = c.into_iter().collect();
+                next = end + 1;
+                self.cv.spec_vim_insert = true;
+                changed = true;
+            }
+            _ => {}
+        }
+        if matches!(
+            key,
+            Key::H | Key::J | Key::K | Key::L | Key::A | Key::O | Key::X
+        ) {
+            set_spec_cursor(ctx, text_id, next);
+        }
+        changed
     }
 
     fn pointer_input(&mut self, ctx: &egui::Context, bg: &Response) {
@@ -1444,6 +2185,17 @@ impl TwoNote {
             self.on_press(ctx, l, shift);
         } else if bg.double_clicked() && self.cv.tool == Tool::Select {
             match self.hit(l) {
+                Some(id)
+                    if self
+                        .page()
+                        .elements
+                        .iter()
+                        .any(|e| e.id == id && e.is_spec()) =>
+                {
+                    self.cv.editing_spec = Some(id);
+                    self.cv.spec_edit_checkpointed = false;
+                    self.cv.spec_focus_pending = true;
+                }
                 Some(id)
                     if self
                         .page()
@@ -1575,6 +2327,7 @@ impl TwoNote {
                 _ => self.cv.drag = Drag::ArtCreate { start: l, end: l },
             },
             Tool::Section => self.cv.drag = Drag::SectionCreate { start: l, end: l },
+            Tool::Spec => self.create_spec(l),
             Tool::Pen | Tool::Highlighter => {
                 self.cv.current = vec![l];
                 self.cv.drag = Drag::Ink;
@@ -2392,6 +3145,9 @@ impl TwoNote {
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::S)) {
             self.set_tool(Tool::Section);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::D)) {
+            self.set_tool(Tool::Spec);
+        }
 
         // Herramientas (sin modificadores).
         let plain = ctx.input(|i| i.modifiers.is_none());
@@ -2707,6 +3463,72 @@ impl TwoNote {
         }
         if self.cv.tool == Tool::Section || self.selected_section().is_some() {
             self.section_bar(ctx, view);
+        }
+        if self.cv.tool == Tool::Spec || self.selected_spec().is_some() {
+            self.spec_bar(ctx, view);
+        }
+    }
+
+    fn selected_spec(&self) -> Option<u64> {
+        self.cv.selection.iter().copied().find(|id| {
+            self.page()
+                .elements
+                .iter()
+                .any(|e| e.id == *id && e.is_spec())
+        })
+    }
+
+    fn spec_bar(&mut self, ctx: &egui::Context, view: Rect) {
+        let anchor = if self.cv.palette_rect.is_positive() {
+            self.cv.palette_rect.center_top() - vec2(0.0, 8.0)
+        } else {
+            view.center_bottom() - vec2(0.0, 80.0)
+        };
+        let selected = self.selected_spec();
+        let editing = selected.is_some_and(|id| self.cv.editing_spec == Some(id));
+        let mut edit = false;
+        egui::Area::new(egui::Id::unique("spec_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .show(ctx, |ui| {
+                floating_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Spec · Markdown")
+                                .font(font(12.0, W::Medium))
+                                .color(SECONDARY),
+                        );
+                        if let Some(id) = selected {
+                            if ui
+                                .button(if editing { "Cerrar" } else { "Editar Markdown" })
+                                .clicked()
+                            {
+                                edit = true;
+                            }
+                            ui.label(
+                                RichText::new("Doble clic para editar")
+                                    .font(font(10.5, W::Regular))
+                                    .color(TERTIARY),
+                            );
+                            let _ = id;
+                        } else {
+                            ui.label(
+                                RichText::new("Clic en el lienzo para crear")
+                                    .font(font(10.5, W::Regular))
+                                    .color(TERTIARY),
+                            );
+                        }
+                    });
+                });
+            });
+        if edit {
+            if let Some(id) = selected {
+                self.cv.editing_spec = if editing { None } else { Some(id) };
+                self.cv.spec_focus_pending = !editing;
+                self.cv.spec_edit_checkpointed = false;
+                self.cv.spec_vim_insert = false;
+            }
         }
     }
 

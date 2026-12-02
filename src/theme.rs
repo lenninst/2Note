@@ -181,6 +181,7 @@ pub enum Icon {
     TextTool,
     ArtisticText,
     Section,
+    Spec,
     Lock { locked: bool },
     Ruled,
 }
@@ -348,6 +349,13 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 [pos2(r.left(), r.top() + 4.0), pos2(r.left(), r.bottom())],
                 Stroke::new(1.4, color),
             );
+        }
+        Icon::Spec => {
+            let r = Rect::from_center_size(c, vec2(13.0, 17.0));
+            p.rect_stroke(r, 2.0, st, StrokeKind::Middle);
+            for y in [-4.0, 0.0, 4.0] {
+                line(&[(-4.0, y), (4.0, y)], 1.2, color);
+            }
         }
         Icon::Lock { locked } => {
             let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(12.0, 9.0));

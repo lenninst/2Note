@@ -1061,6 +1061,18 @@ impl TwoNote {
             let mut at = self.pointer_on_page(ctx);
             let mut skipped = 0;
             for f in dropped {
+                let path = f.path();
+                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+                    match std::fs::read_to_string(path) {
+                        Ok(markdown) => {
+                            let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Spec").replace(['-', '_'], " ");
+                            self.insert_spec_document(title, markdown, at.unwrap_or(pos2(80.0, 80.0)));
+                            at = at.map(|p| p + vec2(28.0, 28.0));
+                        }
+                        Err(e) => self.show_toast(format!("No se pudo leer el archivo Markdown: {e}")),
+                    }
+                    continue;
+                }
                 if !images::is_image_path(f.path()) {
                     skipped += 1;
                     continue;
@@ -1072,7 +1084,7 @@ impl TwoNote {
                 at = at.map(|p| p + vec2(28.0, 28.0));
             }
             if skipped > 0 {
-                self.show_toast("Solo se pueden soltar imágenes (PNG, JPEG, GIF, WebP, BMP)");
+                self.show_toast("Suelta imágenes (PNG, JPEG, GIF, WebP, BMP) o documentos Markdown (.md)");
             }
         }
     }
