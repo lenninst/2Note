@@ -2,12 +2,18 @@
 //! selección múltiple, mover/redimensionar, historial (deshacer/rehacer), copiar/pegar,
 //! orden de capas, panel de propiedades y fondo de hoja.
 
-use crate::model::{Background, Body, Dash, Element, Fill, Page, Shape, ShapeKind, Style, BLOCK_WIDTH, TEXT_PAD};
+use crate::model::{
+    artistic_estimate, Background, Body, Dash, Element, Fill, Page, Shape, ShapeKind, Style,
+    ARTISTIC_DEFAULT, ARTISTIC_MAX, ARTISTIC_MIN, BLOCK_WIDTH, TEXT_PAD,
+};
 use crate::richtext::{self, Fmt, TEXT_SIZE};
-use crate::theme::{self, font, icon_button, Icon, W, ACCENT, LABEL, SECONDARY, SEPARATOR, TERTIARY};
+use crate::theme::{
+    self, font, icon_button, Icon, ACCENT, LABEL, SECONDARY, SEPARATOR, TERTIARY, W,
+};
 use crate::{rough, TwoNote};
 use eframe::egui::{
-    self, pos2, vec2, Color32, CursorIcon, Key, Margin, Modifiers, Pos2, Rect, Response, RichText, Sense, Vec2,
+    self, emath::TSTransform, pos2, vec2, Color32, CursorIcon, Key, Margin, Modifiers, Pos2, Rect,
+    Response, RichText, Sense, Vec2,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +32,9 @@ pub enum Tool {
     Pen,
     Highlighter,
     Text,
+    /// Texto artístico (Affinity): se arrastra para fijar el tamaño de la letra.
+    Artistic,
+    Section,
     Eraser,
 }
 
@@ -41,13 +50,19 @@ impl Tool {
         })
     }
 
+    /// Herramientas cuyo estilo se elige en el panel de la derecha (el lápiz y el resaltador
+    /// tienen su propia barra sobre la paleta).
     fn uses_style(self) -> bool {
-        self.shape_kind().is_some() || matches!(self, Tool::Pen | Tool::Highlighter)
+        self.shape_kind().is_some()
+    }
+
+    fn is_ink(self) -> bool {
+        matches!(self, Tool::Pen | Tool::Highlighter | Tool::Eraser)
     }
 }
 
 /// (herramienta, icono, atajos, descripción) en el orden de la paleta.
-const TOOLS: [(Tool, Icon, &str, &str); 11] = [
+const TOOLS: [(Tool, Icon, &str, &str); 13] = [
     (Tool::Select, Icon::Cursor, "1", "Selección — V o 1"),
     (Tool::Hand, Icon::Hand, "H", "Mano: mover la hoja — H (o Espacio + arrastrar)"),
     (Tool::Rect, Icon::Rect, "2", "Rectángulo — R o 2"),
@@ -58,6 +73,13 @@ const TOOLS: [(Tool, Icon, &str, &str); 11] = [
     (Tool::Pen, Icon::Pen, "7", "Lápiz — P o 7"),
     (Tool::Highlighter, Icon::Highlighter, "M", "Resaltador — M"),
     (Tool::Text, Icon::TextTool, "8", "Texto — T u 8 (o doble clic en la hoja)"),
+    (
+        Tool::Artistic,
+        Icon::ArtisticText,
+        "⇧T",
+        "Texto artístico — Shift+T\nArrastra hacia abajo para fijar el tamaño de la letra; un clic usa el último tamaño",
+    ),
+    (Tool::Section, Icon::Section, "⇧S", "Sección — arrastra para crear un marco; los elementos dentro quedan asociados"),
     (Tool::Eraser, Icon::Eraser, "0", "Borrador — E o 0"),
 ];
 
@@ -83,22 +105,49 @@ const TOOL_KEYS: [(Key, Tool); 19] = [
     (Key::E, Tool::Eraser),
 ];
 
-/// Colores de Excalidraw.
+const fn rgb(hex: u32) -> [u8; 4] {
+    [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 255]
+}
+
+/// Paleta Catppuccin: tonos Latte (intensos, se leen bien sobre la hoja blanca) más el Base de
+/// Mocha como «negro».
+const CAT_INK: [(&str, [u8; 4]); 11] = [
+    ("Base", rgb(0x1e1e2e)),
+    ("Overlay", rgb(0x7c7f93)),
+    ("Red", rgb(0xd20f39)),
+    ("Peach", rgb(0xfe640b)),
+    ("Yellow", rgb(0xdf8e1d)),
+    ("Green", rgb(0x40a02b)),
+    ("Teal", rgb(0x179299)),
+    ("Sky", rgb(0x04a5e5)),
+    ("Blue", rgb(0x1e66f5)),
+    ("Mauve", rgb(0x8839ef)),
+    ("Pink", rgb(0xea76cb)),
+];
+/// Resaltador: los tonos Latte más luminosos (se pintan semitransparentes).
+const CAT_HIGHLIGHT: [(&str, [u8; 4]); 7] = [
+    ("Yellow", rgb(0xf9d71c)),
+    ("Green", rgb(0x40a02b)),
+    ("Sky", rgb(0x04a5e5)),
+    ("Pink", rgb(0xea76cb)),
+    ("Peach", rgb(0xfe640b)),
+    ("Mauve", rgb(0x8839ef)),
+    ("Red", rgb(0xd20f39)),
+];
+/// Trazo de figuras (Catppuccin Latte).
 const STROKE_COLORS: [[u8; 4]; 5] = [
-    [30, 30, 30, 255],
-    [224, 49, 49, 255],
-    [47, 158, 68, 255],
-    [25, 113, 194, 255],
-    [240, 140, 0, 255],
+    rgb(0x1e1e2e),
+    rgb(0xd20f39),
+    rgb(0x40a02b),
+    rgb(0x1e66f5),
+    rgb(0xfe640b),
 ];
-const BG_COLORS: [[u8; 4]; 4] = [
-    [255, 201, 201, 255],
-    [178, 242, 187, 255],
-    [165, 216, 255, 255],
-    [255, 236, 153, 255],
-];
+/// Fondo de figuras (Catppuccin Mocha, tonos pastel).
+const BG_COLORS: [[u8; 4]; 4] = [rgb(0xf38ba8), rgb(0xa6e3a1), rgb(0x89b4fa), rgb(0xf9e2af)];
+const PEN_WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
+const HIGHLIGHT_WIDTHS: [f32; 3] = [12.0, 20.0, 32.0];
 const WIDTHS: [f32; 3] = [1.5, 3.0, 5.5];
-const HIGHLIGHT_ALPHA: u8 = 90;
+const HIGHLIGHT_ALPHA: u8 = 100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Handle {
@@ -132,11 +181,33 @@ impl Handle {
 
 pub enum Drag {
     None,
-    Create { id: u64, start: Pos2 },
+    Create {
+        id: u64,
+        start: Pos2,
+    },
     Ink,
-    Move { last: Pos2, moved: bool },
-    Resize { handle: Handle, start_box: Rect, orig: Element },
-    Marquee { start: Pos2, base: Vec<u64> },
+    Move {
+        last: Pos2,
+        moved: bool,
+    },
+    Resize {
+        handle: Handle,
+        start_box: Rect,
+        orig: Element,
+    },
+    Marquee {
+        start: Pos2,
+        base: Vec<u64>,
+    },
+    /// Arrastre de la herramienta de texto artístico: la distancia vertical es el tamaño de letra.
+    ArtCreate {
+        start: Pos2,
+        end: Pos2,
+    },
+    SectionCreate {
+        start: Pos2,
+        end: Pos2,
+    },
     Erase,
     Pan,
 }
@@ -147,6 +218,14 @@ struct TextView {
     /// Esquina del texto en coordenadas de página.
     text_pos: Pos2,
     map: Vec<usize>,
+    /// Zoom con el que se compuso `galley` (está en píxeles de pantalla).
+    zoom: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct InkPrefs {
+    pub color: [u8; 4],
+    pub width: f32,
 }
 
 /// Estado del lienzo que no se guarda en disco.
@@ -163,13 +242,25 @@ pub struct CanvasState {
     pub redo: Vec<Page>,
     clip: Vec<Element>,
     clip_marker: String,
-    /// Alto de cada texto en el último fotograma.
-    text_h: HashMap<u64, f32>,
+    /// Tamaño de cada texto (normal o artístico) en el último fotograma.
+    text_h: HashMap<u64, Vec2>,
+    /// Color y grosor del lápiz y del resaltador (cada uno recuerda los suyos, como en FigJam).
+    pub pen: InkPrefs,
+    pub highlighter: InkPrefs,
+    /// Rectángulo de la paleta de herramientas en el último fotograma (para colocar la barra de tinta).
+    palette_rect: Rect,
+    /// Tamaño de letra y peso para el próximo texto artístico.
+    pub art_size: f32,
+    pub art_bold: bool,
+    pub section_title: String,
+    pub section_color: [u8; 4],
     views: HashMap<u64, TextView>,
     /// Casillas visibles: (rect en página, id del texto, índice crudo, marcada).
     boxes: Vec<(Rect, u64, usize, bool)>,
     /// Esquina del lienzo en pantalla.
     pub origin: Pos2,
+    /// Zoom del lienzo (1 = 100 %).
+    pub zoom: f32,
     pub scroll: Vec2,
     pub pan: Vec2,
 }
@@ -188,9 +279,23 @@ impl Default for CanvasState {
             clip: Vec::new(),
             clip_marker: String::new(),
             text_h: HashMap::new(),
+            pen: InkPrefs {
+                color: CAT_INK[0].1,
+                width: PEN_WIDTHS[1],
+            },
+            highlighter: InkPrefs {
+                color: CAT_HIGHLIGHT[0].1,
+                width: HIGHLIGHT_WIDTHS[1],
+            },
+            palette_rect: Rect::NOTHING,
+            art_size: ARTISTIC_DEFAULT,
+            art_bold: false,
+            section_title: "Sección".into(),
+            section_color: [30, 102, 245, 255],
             views: HashMap::new(),
             boxes: Vec::new(),
             origin: Pos2::ZERO,
+            zoom: 1.0,
             scroll: Vec2::ZERO,
             pan: Vec2::ZERO,
         }
@@ -212,8 +317,18 @@ impl CanvasState {
         self.views.clear();
     }
 
-    fn th(&self, id: u64) -> f32 {
-        self.text_h.get(&id).copied().unwrap_or(26.0)
+    /// De coordenadas de página a pantalla.
+    pub fn ts(&self) -> TSTransform {
+        TSTransform::new(self.origin.to_vec2(), self.zoom)
+    }
+
+    /// De pantalla a coordenadas de página.
+    pub fn to_page(&self, screen: Pos2) -> Pos2 {
+        self.ts().inverse() * screen
+    }
+
+    fn th(&self, id: u64) -> Vec2 {
+        self.text_h.get(&id).copied().unwrap_or(vec2(0.0, 26.0))
     }
 }
 
@@ -223,6 +338,69 @@ pub fn te_id(id: u64) -> egui::Id {
 
 fn to_color(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+pub const ZOOM_MIN: f32 = 0.1;
+pub const ZOOM_MAX: f32 = 8.0;
+/// Tamaño máximo de letra que se rasteriza; por encima se escala la malla (evita desbordar el atlas).
+const MAX_GLYPH_PX: f32 = 600.0;
+
+/// Escala las letras de un texto ya compuesto (para pintarlo con zoom sin perder nitidez).
+fn scale_job(job: &mut egui::text::LayoutJob, z: f32) {
+    if z == 1.0 {
+        return;
+    }
+    for sec in &mut job.sections {
+        sec.format.font_id.size *= z;
+        sec.format.underline.width *= z;
+        sec.format.strikethrough.width *= z;
+    }
+}
+
+/// Niveles de zoom para los botones y Ctrl +/− (la rueda es continua).
+const ZOOM_STEPS: [f32; 15] = [
+    0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0,
+];
+
+fn next_zoom_step(z: f32, up: bool) -> f32 {
+    if up {
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|s| *s > z + 1e-3)
+            .unwrap_or(ZOOM_MAX)
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|s| *s < z - 1e-3)
+            .unwrap_or(ZOOM_MIN)
+    }
+}
+
+fn pad_margin(z: f32) -> Margin {
+    Margin::symmetric(
+        (TEXT_PAD.x * z).round() as i8,
+        (TEXT_PAD.y * z).round() as i8,
+    )
+}
+
+fn artistic_font(size: f32, bold: bool) -> egui::FontId {
+    egui::FontId::new(
+        size,
+        egui::FontFamily::Name(if bold { "tn-b" } else { "tn" }.into()),
+    )
+}
+
+/// Compone un texto artístico: una sola tipografía, sin ajuste de línea.
+fn artistic_job(text: &str, size: f32, color: Color32, bold: bool) -> egui::text::LayoutJob {
+    egui::text::LayoutJob::simple(
+        text.to_owned(),
+        artistic_font(size, bold),
+        color,
+        f32::INFINITY,
+    )
 }
 
 fn random_seed(id: u64) -> u32 {
@@ -238,7 +416,11 @@ fn random_seed(id: u64) -> u32 {
 pub fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let len_sq = ab.length_sq();
-    let t = if len_sq > 0.0 { ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if len_sq > 0.0 {
+        ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (a + ab * t).distance(p)
 }
 
@@ -252,9 +434,12 @@ fn ink_hit(points: &[[f32; 2]], width: f32, p: Pos2, tol: f32) -> bool {
     }
 }
 
-fn element_hit(e: &Element, h: f32, p: Pos2, tol: f32) -> bool {
+fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
     match &e.body {
-        Body::Text { .. } | Body::Image { .. } => e.bbox(h).expand(2.0).contains(p),
+        Body::Section { .. } => e.bbox(h).contains(p),
+        Body::Text { .. } | Body::Image { .. } | Body::Artistic { .. } => {
+            e.bbox(h).expand(2.0).contains(p)
+        }
         Body::Ink { points, width, .. } => ink_hit(points, *width, p, tol),
         Body::Shape(s) => {
             let near = rough::distance_to_outline(s, p) <= tol + s.style.width;
@@ -263,13 +448,17 @@ fn element_hit(e: &Element, h: f32, p: Pos2, tol: f32) -> bool {
     }
 }
 
-fn handles(e: &Element, h: f32) -> Vec<(Handle, Pos2)> {
+/// Asas de redimensionado; `pad` separa las asas de la caja (en unidades de página).
+fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
     match &e.body {
         Body::Shape(s) if s.kind.is_linear() => {
-            vec![(Handle::Start, pos2(s.a[0], s.a[1])), (Handle::End, pos2(s.b[0], s.b[1]))]
+            vec![
+                (Handle::Start, pos2(s.a[0], s.a[1])),
+                (Handle::End, pos2(s.b[0], s.b[1])),
+            ]
         }
         _ => {
-            let r = e.bbox(h).expand(5.0);
+            let r = e.bbox(h).expand(pad);
             let c = r.center();
             let all = [
                 (Handle::Nw, r.left_top()),
@@ -284,12 +473,58 @@ fn handles(e: &Element, h: f32) -> Vec<(Handle, Pos2)> {
             all.into_iter()
                 .filter(|(hd, _)| match &e.body {
                     Body::Text { .. } => matches!(hd, Handle::E | Handle::W),
-                    Body::Image { .. } => hd.is_corner(),
+                    Body::Image { .. } | Body::Artistic { .. } => hd.is_corner(),
                     _ => true,
                 })
                 .collect()
         }
     }
+}
+
+// ---------- Conectores ----------
+
+/// Separación entre el extremo de un conector y el contorno del elemento al que está pegado.
+const CONNECT_GAP: f32 = 6.0;
+/// Distancia de los puntos de conexión al borde del elemento (en pantalla).
+const DOT_OFFSET: f32 = 16.0;
+
+/// ¿Se puede pegar un conector a este elemento? (figuras cerradas, texto e imágenes).
+fn bindable(e: &Element) -> bool {
+    match &e.body {
+        Body::Shape(s) => !s.kind.is_linear(),
+        Body::Ink { .. } | Body::Section { .. } => false,
+        _ => true,
+    }
+}
+
+/// Punto del contorno de `e` en la dirección de `toward` (desde su centro), separado `gap`.
+fn boundary_point(e: &Element, h: Vec2, toward: Pos2, gap: f32) -> Pos2 {
+    let r = e.bbox(h);
+    let c = r.center();
+    let d = toward - c;
+    if d.length() < 1e-3 {
+        return c;
+    }
+    let (rx, ry) = ((r.width() / 2.0).max(1e-3), (r.height() / 2.0).max(1e-3));
+    let t = match &e.body {
+        Body::Shape(s) if s.kind == ShapeKind::Ellipse => {
+            1.0 / ((d.x / rx).powi(2) + (d.y / ry).powi(2)).sqrt()
+        }
+        Body::Shape(s) if s.kind == ShapeKind::Diamond => 1.0 / (d.x.abs() / rx + d.y.abs() / ry),
+        _ => 1.0 / (d.x.abs() / rx).max(d.y.abs() / ry),
+    };
+    c + d * t + d.normalized() * gap
+}
+
+/// Puntos de conexión (arriba, derecha, abajo, izquierda) alrededor de una caja.
+fn connection_dots(r: Rect, offset: f32) -> [Pos2; 4] {
+    let c = r.center();
+    [
+        pos2(c.x, r.top() - offset),
+        pos2(r.right() + offset, c.y),
+        pos2(c.x, r.bottom() + offset),
+        pos2(r.left() - offset, c.y),
+    ]
 }
 
 /// Restringe el punto final con Shift: cuadrado/círculo, o ángulos de 15°.
@@ -333,8 +568,14 @@ fn resize_box(start: Rect, handle: Handle, p: Pos2, keep_aspect: bool) -> Rect {
             _ => start.right_top(),
         };
         let d = p - anchor;
-        let s = (d.x.abs() / start.width()).max(d.y.abs() / start.height()).max(0.02);
-        let corner = anchor + vec2(start.width() * s * d.x.signum(), start.height() * s * d.y.signum());
+        let s = (d.x.abs() / start.width())
+            .max(d.y.abs() / start.height())
+            .max(0.02);
+        let corner = anchor
+            + vec2(
+                start.width() * s * d.x.signum(),
+                start.height() * s * d.y.signum(),
+            );
         return Rect::from_two_pos(anchor, corner);
     }
     Rect::from_two_pos(r.min, r.max)
@@ -342,38 +583,39 @@ fn resize_box(start: Rect, handle: Handle, p: Pos2, keep_aspect: bool) -> Rect {
 
 // ---------- Fondo de hoja ----------
 
-fn paint_background(painter: &egui::Painter, bg: Background, rect: Rect, clip: Rect) {
+fn paint_background(painter: &egui::Painter, bg: Background, rect: Rect, clip: Rect, z: f32) {
     let vis = rect.intersect(clip);
     if !vis.is_positive() {
         return;
     }
-    let first = |step: f32, from: f32, start: f32| start + ((from - start) / step).floor().max(0.0) * step;
+    let first =
+        |step: f32, from: f32, start: f32| start + ((from - start) / step).floor().max(0.0) * step;
     match bg {
         Background::None => {}
         Background::Lines => {
-            let step = 30.0;
+            let step = 30.0 * z;
             let col = Color32::from_rgb(222, 230, 240);
-            let mut y = first(step, vis.top(), rect.top() + 14.0);
+            let mut y = first(step, vis.top(), rect.top() + 14.0 * z);
             while y <= vis.bottom() {
                 painter.hline(vis.x_range(), y, egui::Stroke::new(1.0, col));
                 y += step;
             }
         }
         Background::Dots => {
-            let step = 22.0;
+            let step = 22.0 * z;
             let col = Color32::from_rgb(198, 200, 208);
-            let mut y = first(step, vis.top(), rect.top() + 11.0);
+            let mut y = first(step, vis.top(), rect.top() + 11.0 * z);
             while y <= vis.bottom() {
-                let mut x = first(step, vis.left(), rect.left() + 11.0);
+                let mut x = first(step, vis.left(), rect.left() + 11.0 * z);
                 while x <= vis.right() {
-                    painter.circle_filled(pos2(x, y), 1.1, col);
+                    painter.circle_filled(pos2(x, y), (1.1 * z).max(0.6), col);
                     x += step;
                 }
                 y += step;
             }
         }
         Background::Grid => {
-            let step = 22.0;
+            let step = 22.0 * z;
             let col = Color32::from_rgb(236, 239, 244);
             let mut y = first(step, vis.top(), rect.top());
             while y <= vis.bottom() {
@@ -398,12 +640,14 @@ fn paint_text(
     text: &str,
     width: f32,
     top_left: Pos2,
+    z: f32,
 ) -> (Arc<egui::Galley>, Vec<usize>, Vec<(Rect, usize, bool)>) {
     let composed = richtext::compose(text, true);
     let mut job = composed.job;
-    job.wrap.max_width = width - 2.0 * TEXT_PAD.x;
+    scale_job(&mut job, z);
+    job.wrap.max_width = (width - 2.0 * TEXT_PAD.x) * z;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let text_pos = top_left + TEXT_PAD;
+    let text_pos = top_left + TEXT_PAD * z;
     painter.galley(text_pos, galley.clone(), richtext::INK);
 
     let mut boxes = Vec::new();
@@ -411,22 +655,39 @@ fn paint_text(
         let r = galley
             .pos_from_cursor(egui::text::CCursor::new(pc))
             .translate(text_pos.to_vec2());
-        let center = pos2(r.left() + 8.0, r.center().y);
+        let center = pos2(r.left() + 8.0 * z, r.center().y);
         if done {
-            painter.circle_filled(center, 8.0, ACCENT);
-            let pts = vec![center + vec2(-3.5, 0.2), center + vec2(-1.0, 2.8), center + vec2(3.8, -2.6)];
-            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.8, Color32::WHITE)));
+            painter.circle_filled(center, 8.0 * z, ACCENT);
+            let pts = vec![
+                center + vec2(-3.5, 0.2) * z,
+                center + vec2(-1.0, 2.8) * z,
+                center + vec2(3.8, -2.6) * z,
+            ];
+            painter.add(egui::Shape::line(
+                pts,
+                egui::Stroke::new(1.8 * z, Color32::WHITE),
+            ));
         } else {
-            painter.circle_stroke(center, 7.5, egui::Stroke::new(1.3, TERTIARY));
+            painter.circle_stroke(center, 7.5 * z, egui::Stroke::new(1.3 * z, TERTIARY));
         }
-        boxes.push((Rect::from_center_size(center, vec2(18.0, 18.0)), raw, done));
+        boxes.push((
+            Rect::from_center_size(center, vec2(18.0, 18.0) * z),
+            raw,
+            done,
+        ));
     }
     (galley, composed.map, boxes)
 }
 
-fn paint_ink(painter: &egui::Painter, points: &[[f32; 2]], color: [u8; 4], width: f32, origin: Vec2) {
-    let pts: Vec<Pos2> = points.iter().map(|p| pos2(p[0], p[1]) + origin).collect();
-    paint_polyline(painter, pts, to_color(color), width);
+fn paint_ink(
+    painter: &egui::Painter,
+    points: &[[f32; 2]],
+    color: [u8; 4],
+    width: f32,
+    ts: TSTransform,
+) {
+    let pts: Vec<Pos2> = points.iter().map(|p| ts * pos2(p[0], p[1])).collect();
+    paint_polyline(painter, pts, to_color(color), width * ts.scaling);
 }
 
 fn paint_polyline(painter: &egui::Painter, pts: Vec<Pos2>, color: Color32, width: f32) {
@@ -462,7 +723,12 @@ fn shortcut_fmt(ctx: &egui::Context) -> Option<Fmt> {
         (Ks::new(M::SHIFT, Key::Tab), Fmt::Outdent),
         (Ks::new(M::NONE, Key::Tab), Fmt::Indent),
     ];
-    ctx.input_mut(|i| table.iter().find(|(k, _)| i.consume_shortcut(k)).map(|(_, f)| *f))
+    ctx.input_mut(|i| {
+        table
+            .iter()
+            .find(|(k, _)| i.consume_shortcut(k))
+            .map(|(_, f)| *f)
+    })
 }
 
 enum StyleChange {
@@ -473,6 +739,9 @@ enum StyleChange {
     Dash(Dash),
     Rough(u8),
     Opacity(u8),
+    /// Tamaño de letra del texto artístico.
+    FontSize(f32),
+    Bold(bool),
 }
 
 // ---------- Lógica del lienzo ----------
@@ -538,7 +807,14 @@ impl TwoNote {
             .elements
             .iter()
             .rev()
-            .find(|e| element_hit(e, self.cv.th(e.id), p, 6.0))
+            .filter(|e| !matches!(e.body, Body::Section { .. }))
+            .find(|e| element_hit(e, self.cv.th(e.id), p, 6.0 / self.cv.zoom))
+            .or_else(|| {
+                self.page().elements.iter().rev().find(|e| {
+                    matches!(e.body, Body::Section { .. })
+                        && element_hit(e, self.cv.th(e.id), p, 0.0)
+                })
+            })
             .map(|e| e.id)
     }
 
@@ -551,14 +827,29 @@ impl TwoNote {
             .reduce(|a, b| a.union(b))
     }
 
+    fn expanded_selection(&self) -> Vec<u64> {
+        let mut ids = self.cv.selection.clone();
+        for e in &self.page().elements {
+            if ids.contains(&e.id) {
+                if let Body::Section { members, .. } = &e.body {
+                    ids.extend(members.iter().copied());
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     fn handle_at(&self, p: Pos2) -> Option<(Handle, Element)> {
         let [id] = self.cv.selection[..] else {
             return None;
         };
         let e = self.page().elements.iter().find(|e| e.id == id)?;
-        handles(e, self.cv.th(id))
+        let z = self.cv.zoom;
+        handles(e, self.cv.th(id), 5.0 / z)
             .into_iter()
-            .find(|(_, hp)| hp.distance(p) <= 7.0)
+            .find(|(_, hp)| hp.distance(p) <= 7.0 / z)
             .map(|(h, _)| (h, e.clone()))
     }
 
@@ -566,7 +857,11 @@ impl TwoNote {
     fn begin_edit(&mut self, ctx: &egui::Context, id: u64, raw: usize) {
         self.checkpoint();
         let mut state = egui::text_edit::TextEditState::default();
-        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::one(egui::text::CCursor::new(raw))));
+        state
+            .cursor
+            .set_char_range(Some(egui::text_selection::CCursorRange::one(
+                egui::text::CCursor::new(raw),
+            )));
         state.store(ctx, te_id(id));
         self.focus_block = Some(id);
         self.active_block = Some(id);
@@ -579,7 +874,7 @@ impl TwoNote {
             .views
             .get(&id)
             .map(|v| {
-                let c = v.galley.cursor_from_pos(p - v.text_pos).index.0;
+                let c = v.galley.cursor_from_pos((p - v.text_pos) * v.zoom).index.0;
                 v.map[c.min(v.map.len() - 1)]
             })
             .unwrap_or(0);
@@ -592,7 +887,10 @@ impl TwoNote {
         self.page_mut().elements.push(Element {
             id,
             body: Body::Text {
-                pos: [(p.x - TEXT_PAD.x).max(0.0), (p.y - TEXT_SIZE * 0.6).max(0.0)],
+                pos: [
+                    (p.x - TEXT_PAD.x).max(0.0),
+                    (p.y - TEXT_SIZE * 0.6).max(0.0),
+                ],
                 width: BLOCK_WIDTH,
                 text: String::new(),
             },
@@ -600,6 +898,186 @@ impl TwoNote {
         self.cv.undo.pop(); // `begin_edit` vuelve a guardar; el punto de deshacer es antes de crear.
         self.begin_edit(ctx, id, 0);
         self.dirty = true;
+    }
+
+    /// Crea un texto artístico. Si se arrastró, el alto del arrastre es el tamaño de la letra
+    /// (como en Affinity); con un clic se usa el último tamaño y el clic marca la línea base.
+    fn create_artistic(&mut self, ctx: &egui::Context, start: Pos2, end: Pos2) {
+        let dragged = (end.y - start.y).abs();
+        let (size, top) = if dragged < 6.0 {
+            (self.cv.art_size, start.y - self.cv.art_size * 0.9)
+        } else {
+            (
+                dragged.clamp(ARTISTIC_MIN, ARTISTIC_MAX),
+                start.y.min(end.y),
+            )
+        };
+        self.cv.art_size = size;
+        self.checkpoint();
+        let id = self.new_id();
+        let (color, bold) = (self.cv.style.stroke, self.cv.art_bold);
+        self.page_mut().elements.push(Element {
+            id,
+            body: Body::Artistic {
+                pos: [(start.x - TEXT_PAD.x).max(0.0), (top - TEXT_PAD.y).max(0.0)],
+                size,
+                text: String::new(),
+                color,
+                bold,
+            },
+        });
+        self.cv.undo.pop(); // `begin_edit` vuelve a guardar; el punto de deshacer es antes de crear.
+        self.begin_edit(ctx, id, 0);
+        self.dirty = true;
+        if !self.cv.locked {
+            self.cv.tool = Tool::Select;
+        }
+    }
+
+    /// Texto artístico de la selección (o el último editado) cuyo estilo muestra el panel.
+    fn artistic_target(&self) -> Option<u64> {
+        let is_art = |id: u64| {
+            self.page()
+                .elements
+                .iter()
+                .any(|e| e.id == id && e.is_artistic())
+        };
+        self.cv
+            .selection
+            .iter()
+            .copied()
+            .find(|id| is_art(*id))
+            .or(self.active_block.filter(|id| is_art(*id)))
+    }
+
+    /// Elemento (el de más arriba) al que se pegaría un conector soltado en `p`.
+    fn bind_target(&self, p: Pos2, exclude: u64) -> Option<u64> {
+        let tol = 6.0 / self.cv.zoom;
+        self.page()
+            .elements
+            .iter()
+            .rev()
+            .find(|e| {
+                e.id != exclude && bindable(e) && e.bbox(self.cv.th(e.id)).expand(tol).contains(p)
+            })
+            .map(|e| e.id)
+    }
+
+    /// Elemento cuyos puntos de conexión se muestran con el puntero en `p`, y esos puntos.
+    fn dot_target(&self, p: Pos2) -> Option<(u64, [Pos2; 4])> {
+        let off = DOT_OFFSET / self.cv.zoom;
+        self.page()
+            .elements
+            .iter()
+            .rev()
+            .filter(|e| bindable(e))
+            .map(|e| (e.id, e.bbox(self.cv.th(e.id))))
+            .find(|(_, r)| r.expand(off + 8.0 / self.cv.zoom).contains(p))
+            .map(|(id, r)| (id, connection_dots(r, off)))
+    }
+
+    /// Recoloca los extremos pegados de los conectores para que sigan a sus elementos.
+    /// Si el elemento ya no existe, el extremo se suelta y se queda donde estaba.
+    fn update_connectors(&mut self) {
+        let page = self.page();
+        let find = |id: u64| page.elements.iter().find(|e| e.id == id && bindable(e));
+        let center = |e: &Element| e.bbox(self.cv.th(e.id)).center();
+        let mut updates = Vec::new();
+        for (i, e) in page.elements.iter().enumerate() {
+            let Body::Shape(s) = &e.body else { continue };
+            if !s.kind.is_linear() {
+                continue;
+            }
+            if s.bind_a.is_none() && s.bind_b.is_none() {
+                if !s.route.is_empty() {
+                    updates.push((
+                        i,
+                        pos2(s.a[0], s.a[1]),
+                        pos2(s.b[0], s.b[1]),
+                        None,
+                        None,
+                        Vec::new(),
+                    ));
+                }
+                continue;
+            }
+            let (ea, eb) = (s.bind_a.and_then(find), s.bind_b.and_then(find));
+            let (fa, fb) = (pos2(s.a[0], s.a[1]), pos2(s.b[0], s.b[1]));
+            let a = ea.map_or(fa, |x| {
+                boundary_point(x, self.cv.th(x.id), eb.map_or(fb, center), CONNECT_GAP)
+            });
+            let b = eb.map_or(fb, |x| {
+                boundary_point(x, self.cv.th(x.id), ea.map_or(a, center), CONNECT_GAP)
+            });
+            let (ba, bb) = (ea.map(|x| x.id), eb.map(|x| x.id));
+            let obstacles: Vec<Rect> = page
+                .elements
+                .iter()
+                .filter(|other| {
+                    other.id != e.id
+                        && Some(other.id) != ba
+                        && Some(other.id) != bb
+                        && bindable(other)
+                })
+                .map(|other| other.bbox(self.cv.th(other.id)))
+                .collect();
+            let route: Vec<[f32; 2]> = if ba.is_some() || bb.is_some() {
+                rough::route_orthogonal(a, b, &obstacles, CONNECT_GAP + 12.0)
+                    .into_iter()
+                    .map(|p| [p.x, p.y])
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if a.distance(fa) > 0.01
+                || b.distance(fb) > 0.01
+                || ba != s.bind_a
+                || bb != s.bind_b
+                || route != s.route
+            {
+                updates.push((i, a, b, ba, bb, route));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let page = self.page_mut();
+        for (i, a, b, ba, bb, route) in updates {
+            if let Body::Shape(s) = &mut page.elements[i].body {
+                s.a = [a.x, a.y];
+                s.b = [b.x, b.y];
+                s.bind_a = ba;
+                s.bind_b = bb;
+                s.route = route;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Empieza un conector desde un punto de conexión de `from`, como en FigJam.
+    fn start_connector(&mut self, from: u64, dot: Pos2, l: Pos2) {
+        self.checkpoint();
+        let id = self.new_id();
+        let style = Style {
+            rough: 0,
+            ..self.cv.style
+        };
+        let shape = Shape {
+            kind: ShapeKind::Arrow,
+            a: [dot.x, dot.y],
+            b: [l.x, l.y],
+            style,
+            seed: random_seed(id),
+            bind_a: Some(from),
+            bind_b: None,
+            route: Vec::new(),
+        };
+        self.page_mut().elements.push(Element {
+            id,
+            body: Body::Shape(shape),
+        });
+        self.cv.selection = vec![id];
+        self.cv.drag = Drag::Create { id, start: l };
     }
 
     fn erase_at(&mut self, p: Pos2) {
@@ -622,6 +1100,7 @@ impl TwoNote {
         self.checkpoint();
         let sel = std::mem::take(&mut self.cv.selection);
         self.page_mut().elements.retain(|e| !sel.contains(&e.id));
+        self.update_section_membership();
         self.dirty = true;
     }
 
@@ -642,12 +1121,22 @@ impl TwoNote {
     }
 
     fn insert_copies(&mut self, copies: Vec<Element>, offset: Vec2) -> Vec<u64> {
+        let new_ids: HashMap<u64, u64> = copies.iter().map(|e| (e.id, self.new_id())).collect();
         let mut ids = Vec::new();
         for mut e in copies {
-            e.id = self.new_id();
+            e.id = new_ids[&e.id];
             e.translate(offset);
             if let Body::Shape(s) = &mut e.body {
                 s.seed = random_seed(e.id);
+                // Los conectores siguen pegados solo a elementos copiados con ellos.
+                s.bind_a = s.bind_a.and_then(|t| new_ids.get(&t).copied());
+                s.bind_b = s.bind_b.and_then(|t| new_ids.get(&t).copied());
+            }
+            if let Body::Section { members, .. } = &mut e.body {
+                *members = members
+                    .iter()
+                    .filter_map(|t| new_ids.get(t).copied())
+                    .collect();
             }
             ids.push(e.id);
             self.page_mut().elements.push(e);
@@ -662,12 +1151,24 @@ impl TwoNote {
         self.checkpoint();
         let sel = self.cv.selection.clone();
         let els = std::mem::take(&mut self.page_mut().elements);
-        let (picked, rest): (Vec<Element>, Vec<Element>) = els.into_iter().partition(|e| sel.contains(&e.id));
-        self.page_mut().elements = if to_front { [rest, picked].concat() } else { [picked, rest].concat() };
+        let (picked, rest): (Vec<Element>, Vec<Element>) =
+            els.into_iter().partition(|e| sel.contains(&e.id));
+        self.page_mut().elements = if to_front {
+            [rest, picked].concat()
+        } else {
+            [picked, rest].concat()
+        };
         self.dirty = true;
     }
 
-    fn apply_style(&mut self, change: StyleChange) {
+    /// Aplica un cambio de estilo a la herramienta, a la selección y a `extra` (el texto
+    /// artístico que se está editando, que no forma parte de la selección).
+    fn apply_style(&mut self, change: StyleChange, extra: Option<u64>) {
+        match change {
+            StyleChange::FontSize(s) => self.cv.art_size = s,
+            StyleChange::Bold(b) => self.cv.art_bold = b,
+            _ => {}
+        }
         let st = &mut self.cv.style;
         match change {
             StyleChange::Stroke(c) => st.stroke = c,
@@ -677,11 +1178,13 @@ impl TwoNote {
             StyleChange::Dash(d) => st.dash = d,
             StyleChange::Rough(r) => st.rough = r,
             StyleChange::Opacity(o) => st.opacity = o,
+            StyleChange::FontSize(_) | StyleChange::Bold(_) => {}
         }
-        if self.cv.selection.is_empty() {
+        let mut sel = self.cv.selection.clone();
+        sel.extend(extra);
+        if sel.is_empty() {
             return;
         }
-        let sel = self.cv.selection.clone();
         let page = &mut self.books[self.nb].sections[self.sec].pages[self.pg];
         for e in page.elements.iter_mut().filter(|e| sel.contains(&e.id)) {
             match &mut e.body {
@@ -693,11 +1196,26 @@ impl TwoNote {
                     StyleChange::Dash(d) => s.style.dash = d,
                     StyleChange::Rough(r) => s.style.rough = r,
                     StyleChange::Opacity(o) => s.style.opacity = o,
+                    StyleChange::FontSize(_) | StyleChange::Bold(_) => {}
+                },
+                Body::Artistic {
+                    size, color, bold, ..
+                } => match change {
+                    StyleChange::Stroke(c) => *color = c,
+                    StyleChange::FontSize(s) => *size = s,
+                    StyleChange::Bold(b) => *bold = b,
+                    _ => {}
                 },
                 Body::Ink { color, width, .. } => match change {
                     // Se conserva la transparencia del resaltador.
                     StyleChange::Stroke(c) => *color = [c[0], c[1], c[2], color[3]],
-                    StyleChange::Width(w) => *width = if color[3] < 255 { (w * 4.0).max(14.0) } else { w },
+                    StyleChange::Width(w) => {
+                        *width = if color[3] < 255 {
+                            (w * 4.0).max(14.0)
+                        } else {
+                            w
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -716,69 +1234,181 @@ impl TwoNote {
         for e in &self.page().elements {
             extent = extent.max(e.bbox(self.cv.th(e.id)).max.to_vec2());
         }
+        // Con zoom, la hoja es al menos tan grande como la vista ampliada (para poder acercar en
+        // cualquier punto de lo visible).
+        let z = self.cv.zoom;
         let avail = ui.available_width();
         let avail = if avail.is_finite() { avail } else { 800.0 };
-        let size = vec2(avail.max(extent.x + 240.0), ui.clip_rect().height().max(extent.y + 500.0));
+        let size = vec2(
+            (avail * z.max(1.0)).max(extent.x * z + 240.0),
+            (ui.clip_rect().height() * z.max(1.0)).max(extent.y * z + 500.0),
+        );
         let (rect, bg) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        let origin = rect.min.to_vec2();
         self.cv.origin = rect.min;
+        let ts = self.cv.ts();
 
-        self.pointer_input(&ctx, &bg, origin);
+        self.pointer_input(&ctx, &bg);
+        self.update_connectors();
         self.apply_pending_format(&ctx);
 
         let painter = ui.painter_at(rect);
-        paint_background(&painter, self.page().background, rect, ui.clip_rect());
+        paint_background(&painter, self.page().background, rect, ui.clip_rect(), z);
+
+        // Los marcos se pintan debajo de todo el contenido, aunque se hayan creado después.
+        for e in &self.page().elements {
+            if let Body::Section {
+                rect: r,
+                title,
+                color,
+                ..
+            } = &e.body
+            {
+                let rr = ts * Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]));
+                let col = to_color(*color);
+                painter.rect_filled(rr, 8.0, col.gamma_multiply(0.07));
+                painter.rect_stroke(
+                    rr,
+                    8.0,
+                    egui::Stroke::new(1.5, col.gamma_multiply(0.75)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(rr.min, pos2(rr.right(), rr.top() + 30.0 * z)),
+                    7.0,
+                    col.gamma_multiply(0.14),
+                );
+                painter.text(
+                    rr.left_top() + vec2(12.0 * z, 7.0 * z),
+                    egui::Align2::LEFT_TOP,
+                    title,
+                    font(14.0 * z, W::Semibold),
+                    col,
+                );
+            }
+        }
 
         // Elementos en orden de capas.
         let editing = self.editing_id(&ctx);
         self.cv.boxes.clear();
         {
-            let TwoNote { books, nb, sec, pg, textures, img_dir, cv, .. } = self;
+            let TwoNote {
+                books,
+                nb,
+                sec,
+                pg,
+                textures,
+                img_dir,
+                cv,
+                ..
+            } = self;
             let page = &books[*nb].sections[*sec].pages[*pg];
             for e in &page.elements {
+                if matches!(e.body, Body::Section { .. }) {
+                    continue;
+                }
                 match &e.body {
                     Body::Text { pos, width, text } => {
                         if Some(e.id) == editing {
                             continue;
                         }
-                        let tl = pos2(pos[0], pos[1]) + origin;
-                        let (galley, map, boxes) = paint_text(ui, &painter, text, *width, tl);
-                        cv.text_h.insert(e.id, galley.size().y + 2.0 * TEXT_PAD.y);
+                        let tl = ts * pos2(pos[0], pos[1]);
+                        let (galley, map, boxes) = paint_text(ui, &painter, text, *width, tl, z);
+                        cv.text_h
+                            .insert(e.id, vec2(*width, galley.size().y / z + 2.0 * TEXT_PAD.y));
                         for (r, raw, done) in boxes {
-                            cv.boxes.push((r.translate(-origin), e.id, raw, done));
+                            cv.boxes.push((ts.inverse() * r, e.id, raw, done));
                         }
-                        cv.views.insert(e.id, TextView { galley, text_pos: pos2(pos[0], pos[1]) + TEXT_PAD, map });
+                        let text_pos = pos2(pos[0], pos[1]) + TEXT_PAD;
+                        cv.views.insert(
+                            e.id,
+                            TextView {
+                                galley,
+                                text_pos,
+                                map,
+                                zoom: z,
+                            },
+                        );
                     }
                     Body::Image { file, pos, size } => {
-                        let r = Rect::from_min_size(pos2(pos[0], pos[1]) + origin, vec2(size[0], size[1]));
+                        let r =
+                            ts * Rect::from_min_size(pos2(pos[0], pos[1]), vec2(size[0], size[1]));
                         match textures.get(&ctx, img_dir, file) {
-                            Some(tex) => egui::Image::new((tex.id(), r.size())).corner_radius(6).paint_at(ui, r),
+                            Some(tex) => egui::Image::new((tex.id(), r.size()))
+                                .corner_radius(6)
+                                .paint_at(ui, r),
                             None => {
                                 painter.rect_filled(r, 6.0, theme::FIELD);
-                                painter.text(r.center(), egui::Align2::CENTER_CENTER, "Imagen no encontrada", font(13.0, W::Regular), SECONDARY);
+                                painter.text(
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Imagen no encontrada",
+                                    font(13.0, W::Regular),
+                                    SECONDARY,
+                                );
                             }
                         }
                     }
-                    Body::Ink { points, color, width } => paint_ink(&painter, points, *color, *width, origin),
-                    Body::Shape(s) => rough::paint_shape(&painter, s, origin),
+                    Body::Artistic {
+                        pos,
+                        size,
+                        text,
+                        color,
+                        bold,
+                    } => {
+                        if Some(e.id) == editing {
+                            continue;
+                        }
+                        // Se compone al tamaño de pantalla (nítido); si es enorme, se escala la malla.
+                        let px = (*size * z).min(MAX_GLYPH_PX);
+                        let k = *size * z / px;
+                        let job = artistic_job(text, px, to_color(*color), *bold);
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        let page_pos = pos2(pos[0], pos[1]) + TEXT_PAD;
+                        let at = ts * page_pos;
+                        let mut shape =
+                            egui::epaint::TextShape::new(at, galley.clone(), to_color(*color));
+                        if k > 1.0 {
+                            shape.transform(TSTransform::new(at.to_vec2() * (1.0 - k), k));
+                        }
+                        painter.add(shape);
+                        cv.text_h
+                            .insert(e.id, galley.size() * k / z + 2.0 * TEXT_PAD);
+                        let map = (0..=text.chars().count()).collect();
+                        cv.views.insert(
+                            e.id,
+                            TextView {
+                                galley,
+                                text_pos: page_pos,
+                                map,
+                                zoom: z / k,
+                            },
+                        );
+                    }
+                    Body::Ink {
+                        points,
+                        color,
+                        width,
+                    } => paint_ink(&painter, points, *color, *width, ts),
+                    Body::Shape(s) => rough::paint_shape(&painter, s, ts),
+                    Body::Section { .. } => {}
                 }
             }
         }
 
-        self.text_editor(ui, &ctx, origin, size);
-        self.paint_overlays_canvas(&painter, &ctx, &bg, origin);
+        self.text_editor(ui, &ctx, size);
+        self.paint_overlays_canvas(&painter, &ctx, &bg);
     }
 
     fn editing_id(&self, ctx: &egui::Context) -> Option<u64> {
         self.page()
             .elements
             .iter()
-            .filter(|e| e.is_text())
+            .filter(|e| e.is_editable())
             .map(|e| e.id)
             .find(|id| self.focus_block == Some(*id) || ctx.memory(|m| m.has_focus(te_id(*id))))
     }
 
-    fn pointer_input(&mut self, ctx: &egui::Context, bg: &Response, origin: Vec2) {
+    fn pointer_input(&mut self, ctx: &egui::Context, bg: &Response) {
         let typing = ctx.memory(|m| m.focused().is_some());
         let (pressed, down, released, pos, shift, delta, middle, space) = ctx.input(|i| {
             (
@@ -795,7 +1425,7 @@ impl TwoNote {
         let Some(screen) = pos else {
             return;
         };
-        let l = screen - origin;
+        let l = self.cv.to_page(screen);
 
         // Desplazar la hoja: herramienta mano, Espacio + arrastrar o botón central.
         let pan_gesture = middle || (down && (self.cv.tool == Tool::Hand || (space && !typing)));
@@ -814,7 +1444,15 @@ impl TwoNote {
             self.on_press(ctx, l, shift);
         } else if bg.double_clicked() && self.cv.tool == Tool::Select {
             match self.hit(l) {
-                Some(id) if self.page().elements.iter().any(|e| e.id == id && e.is_text()) => self.edit_at(ctx, id, l),
+                Some(id)
+                    if self
+                        .page()
+                        .elements
+                        .iter()
+                        .any(|e| e.id == id && e.is_editable()) =>
+                {
+                    self.edit_at(ctx, id, l)
+                }
                 None => self.create_text(ctx, l),
                 _ => {}
             }
@@ -823,7 +1461,7 @@ impl TwoNote {
             self.on_drag(l, shift);
         }
         if released {
-            self.on_release();
+            self.on_release(ctx);
         }
     }
 
@@ -832,7 +1470,11 @@ impl TwoNote {
         if matches!(self.cv.tool, Tool::Select | Tool::Text) {
             if let Some(&(_, id, raw, done)) = self.cv.boxes.iter().find(|(r, ..)| r.contains(l)) {
                 self.checkpoint();
-                if let Some(Element { body: Body::Text { text, .. }, .. }) = self.page_mut().get_mut(id) {
+                if let Some(Element {
+                    body: Body::Text { text, .. },
+                    ..
+                }) = self.page_mut().get_mut(id)
+                {
                     richtext::toggle_box(text, raw, done);
                 }
                 self.dirty = true;
@@ -845,8 +1487,23 @@ impl TwoNote {
                 if let Some((handle, orig)) = self.handle_at(l) {
                     self.checkpoint();
                     let start_box = orig.bbox(self.cv.th(orig.id));
-                    self.cv.drag = Drag::Resize { handle, start_box, orig };
+                    self.cv.drag = Drag::Resize {
+                        handle,
+                        start_box,
+                        orig,
+                    };
                     return;
+                }
+                if !shift {
+                    if let Some((from, dots)) = self.dot_target(l) {
+                        if let Some(dot) = dots
+                            .into_iter()
+                            .find(|d| d.distance(l) <= 8.0 / self.cv.zoom)
+                        {
+                            self.start_connector(from, dot, l);
+                            return;
+                        }
+                    }
                 }
                 match self.hit(l) {
                     Some(id) if shift => {
@@ -860,31 +1517,64 @@ impl TwoNote {
                         if !self.cv.selection.contains(&id) {
                             self.cv.selection = vec![id];
                         }
-                        self.cv.drag = Drag::Move { last: l, moved: false };
+                        self.cv.drag = Drag::Move {
+                            last: l,
+                            moved: false,
+                        };
                     }
                     None => {
                         let inside_group = self.cv.selection.len() > 1
                             && self.selection_box().is_some_and(|r| r.contains(l));
                         if inside_group && !shift {
-                            self.cv.drag = Drag::Move { last: l, moved: false };
+                            self.cv.drag = Drag::Move {
+                                last: l,
+                                moved: false,
+                            };
                         } else {
                             if !shift {
                                 self.cv.selection.clear();
                             }
-                            self.cv.drag = Drag::Marquee { start: l, base: self.cv.selection.clone() };
+                            self.cv.drag = Drag::Marquee {
+                                start: l,
+                                base: self.cv.selection.clone(),
+                            };
                         }
                     }
                 }
             }
             Tool::Text => {
                 match self.hit(l) {
-                    Some(id) if self.page().elements.iter().any(|e| e.id == id && e.is_text()) => self.edit_at(ctx, id, l),
+                    Some(id)
+                        if self
+                            .page()
+                            .elements
+                            .iter()
+                            .any(|e| e.id == id && e.is_editable()) =>
+                    {
+                        self.edit_at(ctx, id, l)
+                    }
                     _ => self.create_text(ctx, l),
                 }
                 if !self.cv.locked {
                     self.cv.tool = Tool::Select;
                 }
             }
+            Tool::Artistic => match self.hit(l) {
+                Some(id)
+                    if self
+                        .page()
+                        .elements
+                        .iter()
+                        .any(|e| e.id == id && e.is_editable()) =>
+                {
+                    self.edit_at(ctx, id, l);
+                    if !self.cv.locked {
+                        self.cv.tool = Tool::Select;
+                    }
+                }
+                _ => self.cv.drag = Drag::ArtCreate { start: l, end: l },
+            },
+            Tool::Section => self.cv.drag = Drag::SectionCreate { start: l, end: l },
             Tool::Pen | Tool::Highlighter => {
                 self.cv.current = vec![l];
                 self.cv.drag = Drag::Ink;
@@ -896,11 +1586,31 @@ impl TwoNote {
             }
             Tool::Hand => {}
             tool => {
-                let Some(kind) = tool.shape_kind() else { return };
+                let Some(kind) = tool.shape_kind() else {
+                    return;
+                };
                 self.checkpoint();
                 let id = self.new_id();
-                let shape = Shape { kind, a: [l.x, l.y], b: [l.x, l.y], style: self.cv.style, seed: random_seed(id) };
-                self.page_mut().elements.push(Element { id, body: Body::Shape(shape) });
+                // Una línea o flecha que empieza sobre un elemento queda pegada a él.
+                let bind_a = if kind.is_linear() {
+                    self.bind_target(l, id)
+                } else {
+                    None
+                };
+                let shape = Shape {
+                    kind,
+                    a: [l.x, l.y],
+                    b: [l.x, l.y],
+                    style: self.cv.style,
+                    seed: random_seed(id),
+                    bind_a,
+                    bind_b: None,
+                    route: Vec::new(),
+                };
+                self.page_mut().elements.push(Element {
+                    id,
+                    body: Body::Shape(shape),
+                });
                 self.cv.selection = vec![id];
                 self.cv.drag = Drag::Create { id, start: l };
             }
@@ -910,8 +1620,16 @@ impl TwoNote {
     fn on_drag(&mut self, l: Pos2, shift: bool) {
         match std::mem::replace(&mut self.cv.drag, Drag::None) {
             Drag::Create { id, start } => {
-                if let Some(Element { body: Body::Shape(s), .. }) = self.page_mut().get_mut(id) {
-                    let b = if shift { constrain(s.kind, start, l) } else { l };
+                if let Some(Element {
+                    body: Body::Shape(s),
+                    ..
+                }) = self.page_mut().get_mut(id)
+                {
+                    let b = if shift {
+                        constrain(s.kind, start, l)
+                    } else {
+                        l
+                    };
                     s.b = [b.x, b.y];
                 }
                 self.cv.drag = Drag::Create { id, start };
@@ -929,29 +1647,51 @@ impl TwoNote {
                         self.checkpoint();
                         moved = true;
                     }
-                    let sel = self.cv.selection.clone();
-                    for e in self.page_mut().elements.iter_mut().filter(|e| sel.contains(&e.id)) {
+                    let sel = self.expanded_selection();
+                    for e in self
+                        .page_mut()
+                        .elements
+                        .iter_mut()
+                        .filter(|e| sel.contains(&e.id))
+                    {
                         e.translate(d);
+                        // Mover un conector solo lo despega de lo que no se mueve con él.
+                        if let Body::Shape(s) = &mut e.body {
+                            s.bind_a = s.bind_a.filter(|t| sel.contains(t));
+                            s.bind_b = s.bind_b.filter(|t| sel.contains(t));
+                        }
                     }
                     self.dirty = true;
                 }
                 self.cv.drag = Drag::Move { last: l, moved };
             }
-            Drag::Resize { handle, start_box, orig } => {
+            Drag::Resize {
+                handle,
+                start_box,
+                orig,
+            } => {
                 let mut e = orig.clone();
                 match (&mut e.body, handle) {
                     (Body::Shape(s), Handle::Start | Handle::End) => {
                         let other = if handle == Handle::Start { s.b } else { s.a };
                         let other = pos2(other[0], other[1]);
-                        let p = if shift { constrain(s.kind, other, l) } else { l };
+                        let p = if shift {
+                            constrain(s.kind, other, l)
+                        } else {
+                            l
+                        };
+                        // El extremo arrastrado se despega; al soltarlo se vuelve a pegar si cae sobre algo.
                         if handle == Handle::Start {
                             s.a = [p.x, p.y];
+                            s.bind_a = None;
                         } else {
                             s.b = [p.x, p.y];
+                            s.bind_b = None;
                         }
                     }
                     _ => {
-                        let keep = shift || matches!(e.body, Body::Image { .. });
+                        let keep =
+                            shift || matches!(e.body, Body::Image { .. } | Body::Artistic { .. });
                         let to = resize_box(start_box, handle, l, keep);
                         e.map_box(start_box, to);
                     }
@@ -960,7 +1700,11 @@ impl TwoNote {
                     *slot = e;
                 }
                 self.dirty = true;
-                self.cv.drag = Drag::Resize { handle, start_box, orig };
+                self.cv.drag = Drag::Resize {
+                    handle,
+                    start_box,
+                    orig,
+                };
             }
             Drag::Marquee { start, base } => {
                 let r = Rect::from_two_pos(start, l);
@@ -977,22 +1721,30 @@ impl TwoNote {
                 self.erase_at(l);
                 self.cv.drag = Drag::Erase;
             }
+            Drag::ArtCreate { start, .. } => self.cv.drag = Drag::ArtCreate { start, end: l },
+            Drag::SectionCreate { start, .. } => {
+                self.cv.drag = Drag::SectionCreate { start, end: l }
+            }
             other => self.cv.drag = other,
         }
     }
 
-    fn on_release(&mut self) {
+    fn on_release(&mut self, ctx: &egui::Context) {
         match std::mem::replace(&mut self.cv.drag, Drag::None) {
-            Drag::Create { id, .. } => {
-                let tiny = self
-                    .page()
-                    .elements
-                    .iter()
-                    .find(|e| e.id == id)
-                    .is_none_or(|e| {
-                        let r = e.bbox(0.0);
-                        r.width() < 3.0 && r.height() < 3.0
-                    });
+            Drag::Create { id, start } => {
+                // Se mide el arrastre (no la caja): un conector pegado ya tiene su inicio en el borde.
+                let tiny =
+                    self.page()
+                        .elements
+                        .iter()
+                        .find(|e| e.id == id)
+                        .is_none_or(|e| match &e.body {
+                            Body::Shape(s) => start.distance(pos2(s.b[0], s.b[1])) < 3.0,
+                            _ => true,
+                        });
+                if !tiny {
+                    self.bind_end(id, false);
+                }
                 if tiny {
                     // Un clic sin arrastrar no crea nada.
                     self.page_mut().elements.retain(|e| e.id != id);
@@ -1013,22 +1765,129 @@ impl TwoNote {
                     let id = self.new_id();
                     self.page_mut().elements.push(Element {
                         id,
-                        body: Body::Ink { points: pts.iter().map(|p| [p.x, p.y]).collect(), color, width },
+                        body: Body::Ink {
+                            points: pts.iter().map(|p| [p.x, p.y]).collect(),
+                            color,
+                            width,
+                        },
                     });
                     self.dirty = true;
                 }
             }
+            Drag::ArtCreate { start, end } => self.create_artistic(ctx, start, end),
+            Drag::SectionCreate { start, end } => {
+                let r = Rect::from_two_pos(start, end);
+                if r.width() >= 40.0 && r.height() >= 35.0 {
+                    self.checkpoint();
+                    let id = self.new_id();
+                    let rect = [r.min.x, r.min.y, r.width(), r.height()];
+                    let title = self.cv.section_title.clone();
+                    let color = self.cv.section_color;
+                    self.page_mut().elements.push(Element {
+                        id,
+                        body: Body::Section {
+                            rect,
+                            title,
+                            color,
+                            members: Vec::new(),
+                        },
+                    });
+                    self.cv.selection = vec![id];
+                    self.update_section_membership();
+                    self.dirty = true;
+                    if !self.cv.locked {
+                        self.cv.tool = Tool::Select;
+                    }
+                }
+            }
+            Drag::Resize {
+                handle: h @ (Handle::Start | Handle::End),
+                orig,
+                ..
+            } => self.bind_end(orig.id, h == Handle::Start),
             _ => {}
         }
+        self.update_section_membership();
+    }
+
+    /// Actualiza los vínculos al soltar elementos: el centro dentro del marco asocia, fuera desasocia.
+    fn update_section_membership(&mut self) {
+        let elems = self.page().elements.clone();
+        let sizes = &self.cv.text_h;
+        let memberships: Vec<(u64, Vec<u64>)> = elems
+            .iter()
+            .filter_map(|section| {
+                let Body::Section { .. } = section.body else {
+                    return None;
+                };
+                let r = section.bbox(sizes.get(&section.id).copied().unwrap_or(Vec2::ZERO));
+                let members = elems
+                    .iter()
+                    .filter(|e| e.id != section.id && !matches!(e.body, Body::Section { .. }))
+                    .filter(|e| {
+                        r.contains(
+                            e.bbox(sizes.get(&e.id).copied().unwrap_or(Vec2::ZERO))
+                                .center(),
+                        )
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                Some((section.id, members))
+            })
+            .collect();
+        for (id, members) in memberships {
+            if let Some(Element {
+                body: Body::Section { members: old, .. },
+                ..
+            }) = self.page_mut().get_mut(id)
+            {
+                *old = members;
+            }
+        }
+    }
+
+    /// Pega el extremo de un conector (inicio si `start`) al elemento que tenga debajo.
+    fn bind_end(&mut self, id: u64, start: bool) {
+        let Some(Element {
+            body: Body::Shape(s),
+            ..
+        }) = self.page().elements.iter().find(|e| e.id == id)
+        else {
+            return;
+        };
+        if !s.kind.is_linear() {
+            return;
+        }
+        let (p, other) = if start {
+            (s.a, s.bind_b)
+        } else {
+            (s.b, s.bind_a)
+        };
+        // No se pega los dos extremos al mismo elemento.
+        let target = self
+            .bind_target(pos2(p[0], p[1]), id)
+            .filter(|t| Some(*t) != other);
+        if let Some(Element {
+            body: Body::Shape(s),
+            ..
+        }) = self.page_mut().get_mut(id)
+        {
+            if start {
+                s.bind_a = target;
+            } else {
+                s.bind_b = target;
+            }
+        }
+        self.update_connectors();
     }
 
     /// Color y grosor de la tinta según la herramienta actual.
     fn ink_paint(&self) -> ([u8; 4], f32) {
-        let st = self.cv.style;
         if self.cv.tool == Tool::Highlighter {
-            ([st.stroke[0], st.stroke[1], st.stroke[2], HIGHLIGHT_ALPHA], (st.width * 4.0).max(14.0))
+            let InkPrefs { color: c, width } = self.cv.highlighter;
+            ([c[0], c[1], c[2], HIGHLIGHT_ALPHA], width)
         } else {
-            (st.stroke, st.width)
+            (self.cv.pen.color, self.cv.pen.width)
         }
     }
 
@@ -1040,7 +1899,11 @@ impl TwoNote {
         };
         self.pending_fmt = None;
         let state = egui::text_edit::TextEditState::load(ctx, te_id(id)).unwrap_or_default();
-        let Some(Element { body: Body::Text { text, .. }, .. }) = self.page_mut().get_mut(id) else {
+        let Some(Element {
+            body: Body::Text { text, .. },
+            ..
+        }) = self.page_mut().get_mut(id)
+        else {
             return;
         };
         let n = text.chars().count();
@@ -1051,20 +1914,31 @@ impl TwoNote {
             .unwrap_or([n; 2]);
         let (a, z) = richtext::apply(text, c0, c1, f);
         let mut state = state;
-        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-            egui::text::CCursor::new(a),
-            egui::text::CCursor::new(z),
-        )));
+        state
+            .cursor
+            .set_char_range(Some(egui::text_selection::CCursorRange::two(
+                egui::text::CCursor::new(a),
+                egui::text::CCursor::new(z),
+            )));
         state.store(ctx, te_id(id));
         self.focus_block = Some(id);
         self.dirty = true;
     }
 
     /// Editor del texto en edición (solo uno a la vez), con atajos de formato y listas.
-    fn text_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, origin: Vec2, size: Vec2) {
+    fn text_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, size: Vec2) {
         let Some(id) = self.editing_id(ctx) else {
             return;
         };
+        if self
+            .page()
+            .elements
+            .iter()
+            .any(|e| e.id == id && e.is_artistic())
+        {
+            self.artistic_editor(ui, ctx, id, size);
+            return;
+        }
         let tid = te_id(id);
         let has_focus = ctx.memory(|m| m.has_focus(tid));
         if has_focus {
@@ -1079,7 +1953,11 @@ impl TwoNote {
                 self.cv.selection = vec![id];
             }
             let state = egui::text_edit::TextEditState::load(ctx, tid).unwrap_or_default();
-            let Some(Element { body: Body::Text { text, .. }, .. }) = self.page_mut().get_mut(id) else {
+            let Some(Element {
+                body: Body::Text { text, .. },
+                ..
+            }) = self.page_mut().get_mut(id)
+            else {
                 return;
             };
             let [c0, c1] = state
@@ -1101,40 +1979,53 @@ impl TwoNote {
         }
         if let Some((a, z)) = new_cursor {
             let mut state = egui::text_edit::TextEditState::load(ctx, tid).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-                egui::text::CCursor::new(a),
-                egui::text::CCursor::new(z),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text_selection::CCursorRange::two(
+                    egui::text::CCursor::new(a),
+                    egui::text::CCursor::new(z),
+                )));
             state.store(ctx, tid);
             self.dirty = true;
         }
 
         let focus_now = self.focus_block == Some(id);
-        let Some(Element { body: Body::Text { pos, width, text }, .. }) = self.page_mut().get_mut(id) else {
+        let (ts, z) = (self.cv.ts(), self.cv.zoom);
+        let Some(Element {
+            body: Body::Text { pos, width, text },
+            ..
+        }) = self.page_mut().get_mut(id)
+        else {
             return;
         };
-        let top_left = pos2(pos[0], pos[1]) + origin;
-        let max_rect = Rect::from_min_size(top_left, vec2(*width, size.y));
+        let top_left = ts * pos2(pos[0], pos[1]);
+        let max_rect = Rect::from_min_size(top_left, vec2(*width * z, size.y));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let mut job = richtext::compose(buf.as_str(), false).job;
+            scale_job(&mut job, z);
             job.wrap.max_width = wrap;
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let resp = child.add(
             egui::TextEdit::multiline(text)
                 .id(tid)
-                .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(TEXT_PAD.x as i8, TEXT_PAD.y as i8)))
-                .font(font(TEXT_SIZE, W::Regular))
-                .desired_width(*width)
+                .frame(egui::Frame::NONE.inner_margin(pad_margin(z)))
+                .font(font(TEXT_SIZE * z, W::Regular))
+                .desired_width(*width * z)
                 .desired_rows(1)
                 .lock_focus(true)
                 .layouter(&mut layouter),
         );
         let empty = text.trim().is_empty();
         let changed = resp.changed();
-        ui.painter().rect_stroke(resp.rect.expand(3.0), 6.0, egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.35)), egui::StrokeKind::Outside);
-        self.cv.text_h.insert(id, resp.rect.height());
+        ui.painter().rect_stroke(
+            resp.rect.expand(3.0),
+            6.0,
+            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.35)),
+            egui::StrokeKind::Outside,
+        );
+        self.cv.text_h.insert(id, resp.rect.size() / z);
         if changed {
             self.dirty = true;
         }
@@ -1150,11 +2041,103 @@ impl TwoNote {
         }
     }
 
+    /// Editor de un texto artístico: sin ajuste de línea, crece hacia la derecha al escribir.
+    fn artistic_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64, size: Vec2) {
+        let tid = te_id(id);
+        if ctx.memory(|m| m.has_focus(tid)) {
+            self.active_block = Some(id);
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                ctx.memory_mut(|m| m.surrender_focus(tid));
+                self.cv.selection = vec![id];
+            }
+        }
+        let focus_now = self.focus_block == Some(id);
+        let measured = self.cv.th(id);
+        let (ts, z) = (self.cv.ts(), self.cv.zoom);
+        let Some(Element {
+            body:
+                Body::Artistic {
+                    pos,
+                    size: fs,
+                    text,
+                    color,
+                    bold,
+                },
+            ..
+        }) = self.page_mut().get_mut(id)
+        else {
+            return;
+        };
+        let (fs, col, bold) = (*fs, to_color(*color), *bold);
+        // Ancho del texto más un carácter de holgura para lo que se va a escribir.
+        let w = measured.x.max(artistic_estimate(text, fs).x) + fs;
+        let top_left = ts * pos2(pos[0], pos[1]);
+        let max_rect = Rect::from_min_size(top_left, vec2((w + 2.0 * TEXT_PAD.x) * z, size.y));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
+        // En el editor la letra se limita a MAX_GLYPH_PX (con zooms extremos se ve más pequeña).
+        let px = (fs * z).min(MAX_GLYPH_PX);
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+            ui.fonts_mut(|f| f.layout_job(artistic_job(buf.as_str(), px, col, bold)))
+        };
+        let out = egui::TextEdit::multiline(text)
+            .id(tid)
+            .frame(egui::Frame::NONE.inner_margin(pad_margin(z)))
+            .font(artistic_font(px, bold))
+            .text_color(col)
+            .desired_width(w * z)
+            .desired_rows(1)
+            .lock_focus(true)
+            .clip_text(false)
+            .layouter(&mut layouter)
+            .show(&mut child);
+        let resp = out.response;
+        let empty = text.trim().is_empty();
+        let real = out.galley.size() * (fs * z / px) / z + 2.0 * TEXT_PAD;
+        let outline = Rect::from_min_size(top_left, real.max(vec2(fs * 0.6, 0.0)) * z);
+        ui.painter().rect_stroke(
+            outline.expand(3.0),
+            6.0,
+            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.35)),
+            egui::StrokeKind::Outside,
+        );
+        self.cv.text_h.insert(id, real);
+        if resp.changed() {
+            self.dirty = true;
+        }
+        if focus_now {
+            resp.request_focus();
+            self.focus_block = None;
+        }
+        if resp.lost_focus() && empty {
+            self.page_mut().elements.retain(|e| e.id != id);
+            self.active_block = None;
+            self.cv.selection.retain(|s| *s != id);
+            self.dirty = true;
+        }
+    }
+
     /// Selección, recuadro de selección, trazo en curso y cursores.
-    fn paint_overlays_canvas(&mut self, painter: &egui::Painter, ctx: &egui::Context, bg: &Response, origin: Vec2) {
+    fn paint_overlays_canvas(
+        &mut self,
+        painter: &egui::Painter,
+        ctx: &egui::Context,
+        bg: &Response,
+    ) {
+        let (ts, z) = (self.cv.ts(), self.cv.zoom);
         let dashed = |r: Rect, col: Color32| {
-            let pts = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-            painter.extend(egui::Shape::dashed_line(&pts, egui::Stroke::new(1.0, col), 4.0, 3.0));
+            let pts = vec![
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+                r.left_top(),
+            ];
+            painter.extend(egui::Shape::dashed_line(
+                &pts,
+                egui::Stroke::new(1.0, col),
+                4.0,
+                3.0,
+            ));
         };
 
         // Selección.
@@ -1166,64 +2149,193 @@ impl TwoNote {
             .cloned()
             .collect();
         for e in &selected {
-            let r = e.bbox(self.cv.th(e.id)).translate(origin).expand(5.0);
+            let r = (ts * e.bbox(self.cv.th(e.id))).expand(5.0);
             if !matches!(&e.body, Body::Shape(s) if s.kind.is_linear()) {
                 dashed(r, ACCENT);
             }
         }
         if selected.len() > 1 {
             if let Some(r) = self.selection_box() {
-                dashed(r.translate(origin).expand(9.0), ACCENT.gamma_multiply(0.6));
+                dashed((ts * r).expand(9.0), ACCENT.gamma_multiply(0.6));
             }
         }
         if let [e] = &selected[..] {
             if self.cv.idle() || matches!(self.cv.drag, Drag::Resize { .. }) {
-                for (h, p) in handles(e, self.cv.th(e.id)) {
-                    let c = p + origin;
+                for (h, p) in handles(e, self.cv.th(e.id), 5.0 / z) {
+                    let c = ts * p;
                     if matches!(h, Handle::Start | Handle::End) {
                         painter.circle_filled(c, 5.0, Color32::WHITE);
                         painter.circle_stroke(c, 5.0, egui::Stroke::new(1.5, ACCENT));
                     } else {
                         let r = Rect::from_center_size(c, vec2(8.0, 8.0));
                         painter.rect_filled(r, 2.0, Color32::WHITE);
-                        painter.rect_stroke(r, 2.0, egui::Stroke::new(1.3, ACCENT), egui::StrokeKind::Middle);
+                        painter.rect_stroke(
+                            r,
+                            2.0,
+                            egui::Stroke::new(1.3, ACCENT),
+                            egui::StrokeKind::Middle,
+                        );
                     }
                 }
             }
         }
 
         // Recuadro de selección.
-        if let (Drag::Marquee { start, .. }, Some(p)) = (&self.cv.drag, ctx.input(|i| i.pointer.interact_pos())) {
-            let r = Rect::from_two_pos(*start + origin, p);
+        if let (Drag::Marquee { start, .. }, Some(p)) =
+            (&self.cv.drag, ctx.input(|i| i.pointer.interact_pos()))
+        {
+            let r = Rect::from_two_pos(ts * *start, p);
             painter.rect_filled(r, 2.0, ACCENT.gamma_multiply(0.07));
-            painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.7)), egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                r,
+                2.0,
+                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.7)),
+                egui::StrokeKind::Middle,
+            );
+        }
+
+        // Texto artístico en creación: guía vertical con el tamaño de letra.
+        if let Drag::ArtCreate { start, end } = self.cv.drag {
+            let (a, b) = (ts * start, ts * pos2(start.x, end.y));
+            let stroke = egui::Stroke::new(1.5, ACCENT);
+            painter.line_segment([a, b], stroke);
+            for y in [a.y, b.y] {
+                painter.line_segment([pos2(a.x - 5.0, y), pos2(a.x + 5.0, y)], stroke);
+            }
+            let h = (end.y - start.y).abs();
+            if h >= 6.0 {
+                let pt = h.clamp(ARTISTIC_MIN, ARTISTIC_MAX);
+                let top = a.y.min(b.y);
+                painter.text(
+                    pos2(a.x + 8.0, top),
+                    egui::Align2::LEFT_TOP,
+                    "Aa",
+                    artistic_font((pt * z).min(MAX_GLYPH_PX), self.cv.art_bold),
+                    to_color(self.cv.style.stroke).gamma_multiply(0.3),
+                );
+                painter.text(
+                    pos2(a.x + 8.0, a.y.max(b.y) + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{pt:.0} pt"),
+                    font(11.0, W::Medium),
+                    ACCENT,
+                );
+            }
+        }
+
+        if let Drag::SectionCreate { start, end } = self.cv.drag {
+            let r = ts * Rect::from_two_pos(start, end);
+            painter.rect_filled(r, 8.0, ACCENT.gamma_multiply(0.07));
+            painter.rect_stroke(
+                r,
+                8.0,
+                egui::Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                r.left_top() + vec2(12.0, 7.0),
+                egui::Align2::LEFT_TOP,
+                "Sección",
+                font(14.0, W::Semibold),
+                ACCENT,
+            );
+        }
+
+        // Conectores: resalta el elemento al que se pegaría el extremo que se arrastra.
+        let pointer = ctx
+            .input(|i| i.pointer.interact_pos())
+            .map(|p| self.cv.to_page(p));
+        let dragging_end = match &self.cv.drag {
+            Drag::Create { id, .. } => Some(*id),
+            Drag::Resize {
+                handle: Handle::Start | Handle::End,
+                orig,
+                ..
+            } => Some(orig.id),
+            _ => None,
+        }
+        .filter(|id| {
+            self.page()
+                .elements
+                .iter()
+                .any(|e| e.id == *id && matches!(&e.body, Body::Shape(s) if s.kind.is_linear()))
+        });
+        let hovering_line_tool =
+            self.cv.idle() && matches!(self.cv.tool, Tool::Arrow | Tool::Line) && bg.hovered();
+        if let Some(p) = pointer.filter(|_| dragging_end.is_some() || hovering_line_tool) {
+            if let Some(t) = self.bind_target(p, dragging_end.unwrap_or(0)) {
+                if let Some(e) = self.page().elements.iter().find(|e| e.id == t) {
+                    let r = (ts * e.bbox(self.cv.th(t))).expand(4.0);
+                    painter.rect_stroke(
+                        r,
+                        6.0,
+                        egui::Stroke::new(2.0, ACCENT.gamma_multiply(0.8)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+        // Puntos de conexión al pasar sobre un elemento (herramienta de selección).
+        if self.cv.tool == Tool::Select && self.cv.idle() && bg.hovered() {
+            if let Some(p) = pointer {
+                if self.handle_at(p).is_none() {
+                    if let Some((_, dots)) = self.dot_target(p) {
+                        for d in dots {
+                            let c = ts * d;
+                            let hot = d.distance(p) <= 8.0 / z;
+                            painter.circle_filled(
+                                c,
+                                if hot { 6.0 } else { 4.5 },
+                                if hot { ACCENT } else { Color32::WHITE },
+                            );
+                            painter.circle_stroke(
+                                c,
+                                if hot { 6.0 } else { 4.5 },
+                                egui::Stroke::new(1.5, ACCENT),
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Trazo en curso.
         if !self.cv.current.is_empty() {
             let (color, width) = self.ink_paint();
-            paint_polyline(painter, self.cv.current.iter().map(|p| *p + origin).collect(), to_color(color), width);
+            paint_polyline(
+                painter,
+                self.cv.current.iter().map(|p| ts * *p).collect(),
+                to_color(color),
+                width * z,
+            );
         }
 
         // Cursores.
         if !bg.hovered() {
             return;
         }
-        let hover = ctx.input(|i| i.pointer.hover_pos()).map(|p| p - origin);
+        let hover = ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| self.cv.to_page(p));
         let cursor = match self.cv.tool {
             Tool::Hand => Some(CursorIcon::Grab),
-            Tool::Text => Some(CursorIcon::Text),
+            Tool::Text | Tool::Artistic => Some(CursorIcon::Text),
             Tool::Pen | Tool::Highlighter => Some(CursorIcon::Crosshair),
             Tool::Eraser => {
                 if let Some(p) = hover {
                     let r = 8.0_f32.max(self.cv.style.width * 2.0);
-                    painter.circle_stroke(p + origin, r, egui::Stroke::new(1.0, SECONDARY));
+                    painter.circle_stroke(ts * p, r * z, egui::Stroke::new(1.0, SECONDARY));
                 }
                 Some(CursorIcon::None)
             }
             Tool::Select => hover.and_then(|p| {
+                let on_dot = self.dot_target(p).is_some_and(|(_, dots)| {
+                    dots.iter().any(|d| d.distance(p) <= 8.0 / self.cv.zoom)
+                });
                 if let Some((h, _)) = self.handle_at(p) {
                     Some(h.cursor())
+                } else if on_dot {
+                    Some(CursorIcon::Crosshair)
                 } else if self.cv.boxes.iter().any(|(r, ..)| r.contains(p)) {
                     Some(CursorIcon::PointingHand)
                 } else if self.hit(p).is_some() {
@@ -1274,6 +2386,13 @@ impl TwoNote {
             self.dirty = true;
         }
 
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::T)) {
+            self.set_tool(Tool::Artistic);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::S)) {
+            self.set_tool(Tool::Section);
+        }
+
         // Herramientas (sin modificadores).
         let plain = ctx.input(|i| i.modifiers.is_none());
         if plain {
@@ -1293,7 +2412,11 @@ impl TwoNote {
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                 if let [id] = self.cv.selection[..] {
-                    if let Some(Element { body: Body::Text { text, .. }, .. }) = self.page().elements.iter().find(|e| e.id == id) {
+                    if let Some(Element {
+                        body: Body::Text { text, .. } | Body::Artistic { text, .. },
+                        ..
+                    }) = self.page().elements.iter().find(|e| e.id == id)
+                    {
                         let end = text.chars().count();
                         self.begin_edit(ctx, id, end);
                     }
@@ -1331,10 +2454,16 @@ impl TwoNote {
         let _ = step;
         if nudge != Vec2::ZERO && !self.cv.selection.is_empty() {
             self.checkpoint();
-            let sel = self.cv.selection.clone();
-            for e in self.page_mut().elements.iter_mut().filter(|e| sel.contains(&e.id)) {
+            let sel = self.expanded_selection();
+            for e in self
+                .page_mut()
+                .elements
+                .iter_mut()
+                .filter(|e| sel.contains(&e.id))
+            {
                 e.translate(nudge);
             }
+            self.update_section_membership();
             self.dirty = true;
         }
 
@@ -1351,10 +2480,17 @@ impl TwoNote {
                         .cloned()
                         .collect();
                     // En el portapapeles del sistema queda el texto de lo copiado (útil en otras apps).
-                    let text: Vec<&str> = self.cv.clip.iter().filter_map(|e| match &e.body {
-                        Body::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    }).collect();
+                    let text: Vec<&str> = self
+                        .cv
+                        .clip
+                        .iter()
+                        .filter_map(|e| match &e.body {
+                            Body::Text { text, .. } | Body::Artistic { text, .. } => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     let marker = if text.is_empty() {
                         format!("[TwoNote: {} elementos]", self.cv.clip.len())
                     } else {
@@ -1372,16 +2508,23 @@ impl TwoNote {
                         let copies = self.cv.clip.clone();
                         let offset = self.paste_offset(ctx, &copies);
                         self.cv.selection = self.insert_copies(copies, offset);
+                        self.update_section_membership();
                         self.set_tool(Tool::Select);
                         self.dirty = true;
                     } else if !text.trim().is_empty() {
                         // Texto de otra app: un cuadro de texto nuevo, como en Excalidraw.
                         self.checkpoint();
-                        let at = self.pointer_on_page(ctx).unwrap_or(pos2(0.0, crate::content_bottom(self.page()) + 16.0));
+                        let at = self
+                            .pointer_on_page(ctx)
+                            .unwrap_or(pos2(0.0, crate::content_bottom(self.page()) + 16.0));
                         let id = self.new_id();
                         self.page_mut().elements.push(Element {
                             id,
-                            body: Body::Text { pos: [at.x.max(0.0), at.y.max(0.0)], width: BLOCK_WIDTH, text },
+                            body: Body::Text {
+                                pos: [at.x.max(0.0), at.y.max(0.0)],
+                                width: BLOCK_WIDTH,
+                                text,
+                            },
                         });
                         self.set_tool(Tool::Select);
                         self.cv.selection = vec![id];
@@ -1395,10 +2538,97 @@ impl TwoNote {
 
     /// Desplazamiento al pegar: bajo el puntero si está en la hoja; si no, un poco desplazado.
     fn paste_offset(&self, ctx: &egui::Context, copies: &[Element]) -> Vec2 {
-        let bbox = copies.iter().map(|e| e.bbox(self.cv.th(e.id))).reduce(|a, b| a.union(b));
+        let bbox = copies
+            .iter()
+            .map(|e| e.bbox(self.cv.th(e.id)))
+            .reduce(|a, b| a.union(b));
         match (self.pointer_on_page(ctx), bbox) {
             (Some(p), Some(b)) => p - b.center(),
             _ => vec2(20.0, 20.0),
+        }
+    }
+
+    // ---------- Zoom ----------
+
+    /// Cambia el zoom manteniendo quieto el punto de la hoja que está bajo `anchor` (pantalla).
+    pub fn zoom_to(&mut self, new: f32, anchor: Pos2) {
+        let z = self.cv.zoom;
+        let nz = new.clamp(ZOOM_MIN, ZOOM_MAX);
+        if (nz - z).abs() < 1e-4 {
+            return;
+        }
+        let p = self.cv.to_page(anchor).to_vec2();
+        // El desplazamiento nuevo es el viejo + p·(nz − z); `pan` se resta del desplazamiento.
+        self.cv.pan -= p * (nz - z);
+        self.cv.zoom = nz;
+    }
+
+    /// Ctrl + rueda (o pellizco en el panel táctil) hacia el puntero, y Ctrl + / Ctrl − / Ctrl 0
+    /// hacia el centro de la vista, como en Affinity.
+    pub fn zoom_input(&mut self, ctx: &egui::Context, view: Rect) {
+        let (zd, hover) = ctx.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        if zd != 1.0 {
+            if let Some(h) = hover.filter(|h| view.contains(*h)) {
+                self.zoom_to(self.cv.zoom * zd, h);
+            }
+        }
+        let cmd = Modifiers::COMMAND;
+        let (zoom_in, zoom_out, reset) = ctx.input_mut(|i| {
+            (
+                i.consume_key(cmd, Key::Plus) || i.consume_key(cmd, Key::Equals),
+                i.consume_key(cmd, Key::Minus),
+                i.consume_key(cmd, Key::Num0),
+            )
+        });
+        let z = self.cv.zoom;
+        if zoom_in {
+            self.zoom_to(next_zoom_step(z, true), view.center());
+        } else if zoom_out {
+            self.zoom_to(next_zoom_step(z, false), view.center());
+        } else if reset {
+            self.zoom_to(1.0, view.center());
+        }
+    }
+
+    /// Indicador de zoom flotante (abajo a la izquierda): − 100 % +.
+    pub fn zoom_controls(&mut self, ctx: &egui::Context, view: Rect) {
+        let z = self.cv.zoom;
+        let mut target = None;
+        egui::Area::new(egui::Id::unique("zoom_controls"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(view.left_bottom() + vec2(14.0, -18.0))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .show(ctx, |ui| {
+                floating_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                        let btn = |ui: &mut egui::Ui, label: String, w: f32, tip: &str| {
+                            let text = RichText::new(label)
+                                .font(font(13.0, W::Medium))
+                                .color(LABEL);
+                            ui.add(egui::Button::new(text).frame(false).min_size(vec2(w, 28.0)))
+                                .on_hover_text(tip)
+                                .clicked()
+                        };
+                        if btn(ui, "−".into(), 28.0, "Alejar — Ctrl + rueda o Ctrl −") {
+                            target = Some(next_zoom_step(z, false));
+                        }
+                        if btn(
+                            ui,
+                            format!("{:.0} %", z * 100.0),
+                            58.0,
+                            "Volver al 100 % — Ctrl 0",
+                        ) {
+                            target = Some(1.0);
+                        }
+                        if btn(ui, "+".into(), 28.0, "Acercar — Ctrl + rueda o Ctrl +") {
+                            target = Some(next_zoom_step(z, true));
+                        }
+                    });
+                });
+            });
+        if let Some(t) = target {
+            self.zoom_to(t, view.center());
         }
     }
 
@@ -1406,7 +2636,7 @@ impl TwoNote {
 
     /// Paleta de herramientas flotante, abajo en el centro (como la barra de Excalidraw).
     pub fn tool_palette(&mut self, ctx: &egui::Context, view: Rect) {
-        egui::Area::new(egui::Id::unique("tool_palette"))
+        let resp = egui::Area::new(egui::Id::unique("tool_palette"))
             .order(egui::Order::Foreground)
             .fixed_pos(view.center_bottom() - vec2(0.0, 18.0))
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -1416,8 +2646,21 @@ impl TwoNote {
                     ui.set_max_width((view.width() - 40.0).max(200.0));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                        let tip = if self.cv.locked { "Herramienta fijada (Q)" } else { "Fijar herramienta tras dibujar (Q)" };
-                        if icon_button(ui, Icon::Lock { locked: self.cv.locked }, self.cv.locked, tip).clicked() {
+                        let tip = if self.cv.locked {
+                            "Herramienta fijada (Q)"
+                        } else {
+                            "Fijar herramienta tras dibujar (Q)"
+                        };
+                        if icon_button(
+                            ui,
+                            Icon::Lock {
+                                locked: self.cv.locked,
+                            },
+                            self.cv.locked,
+                            tip,
+                        )
+                        .clicked()
+                        {
                             self.cv.locked = !self.cv.locked;
                         }
                         divider(ui);
@@ -1426,8 +2669,10 @@ impl TwoNote {
                             if r.clicked() {
                                 self.set_tool(tool);
                             }
-                            if tool == Tool::Text {
-                                if tool_button(ui, Icon::Photo, false, "9", "Insertar imagen — 9").clicked() {
+                            if tool == Tool::Artistic {
+                                if tool_button(ui, Icon::Photo, false, "9", "Insertar imagen — 9")
+                                    .clicked()
+                                {
                                     self.pick_images();
                                 }
                             }
@@ -1435,15 +2680,208 @@ impl TwoNote {
                         divider(ui);
                         let can_undo = !self.cv.undo.is_empty();
                         let can_redo = !self.cv.redo.is_empty();
-                        if ui.add_enabled_ui(can_undo, |ui| icon_button(ui, Icon::Undo, false, "Deshacer (Ctrl+Z)")).inner.clicked() {
+                        if ui
+                            .add_enabled_ui(can_undo, |ui| {
+                                icon_button(ui, Icon::Undo, false, "Deshacer (Ctrl+Z)")
+                            })
+                            .inner
+                            .clicked()
+                        {
                             self.undo();
                         }
-                        if ui.add_enabled_ui(can_redo, |ui| icon_button(ui, Icon::Redo, false, "Rehacer (Ctrl+Shift+Z)")).inner.clicked() {
+                        if ui
+                            .add_enabled_ui(can_redo, |ui| {
+                                icon_button(ui, Icon::Redo, false, "Rehacer (Ctrl+Shift+Z)")
+                            })
+                            .inner
+                            .clicked()
+                        {
                             self.redo();
                         }
                     });
                 });
             });
+        self.cv.palette_rect = resp.response.rect;
+        if self.cv.tool.is_ink() {
+            self.ink_bar(ctx, view);
+        }
+        if self.cv.tool == Tool::Section || self.selected_section().is_some() {
+            self.section_bar(ctx, view);
+        }
+    }
+
+    fn selected_section(&self) -> Option<(u64, String, [u8; 4])> {
+        self.cv.selection.iter().find_map(|id| {
+            self.page()
+                .elements
+                .iter()
+                .find(|e| e.id == *id)
+                .and_then(|e| match &e.body {
+                    Body::Section { title, color, .. } => Some((*id, title.clone(), *color)),
+                    _ => None,
+                })
+        })
+    }
+
+    /// Opciones contextuales de sección, en la misma posición que la barra de tinta.
+    fn section_bar(&mut self, ctx: &egui::Context, view: Rect) {
+        let anchor = if self.cv.palette_rect.is_positive() {
+            self.cv.palette_rect.center_top() - vec2(0.0, 8.0)
+        } else {
+            view.center_bottom() - vec2(0.0, 80.0)
+        };
+        let selected = self.selected_section();
+        let mut title = selected
+            .as_ref()
+            .map_or_else(|| self.cv.section_title.clone(), |(_, t, _)| t.clone());
+        let mut title_changed = false;
+        let mut new_color = None;
+        egui::Area::new(egui::Id::unique("section_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .show(ctx, |ui| {
+                floating_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 2.0);
+                        ui.label(
+                            RichText::new("Sección")
+                                .font(font(12.0, W::Medium))
+                                .color(SECONDARY),
+                        );
+                        title_changed = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut title)
+                                    .desired_width(120.0)
+                                    .hint_text("Nombre"),
+                            )
+                            .changed();
+                        divider(ui);
+                        let current = selected
+                            .as_ref()
+                            .map_or(self.cv.section_color, |(_, _, c)| *c);
+                        for color in STROKE_COLORS {
+                            if color_dot(ui, to_color(color), current == color, false).clicked() {
+                                new_color = Some(color);
+                            }
+                        }
+                    });
+                });
+            });
+        if title_changed {
+            if let Some((id, _, _)) = &selected {
+                self.checkpoint();
+                if let Some(Element {
+                    body: Body::Section { title: current, .. },
+                    ..
+                }) = self.page_mut().get_mut(*id)
+                {
+                    *current = title;
+                    self.dirty = true;
+                }
+            } else {
+                self.cv.section_title = title;
+            }
+        }
+        if let Some(color) = new_color {
+            self.cv.section_color = color;
+            if let Some((id, _, _)) = &selected {
+                self.checkpoint();
+                if let Some(Element {
+                    body: Body::Section { color: current, .. },
+                    ..
+                }) = self.page_mut().get_mut(*id)
+                {
+                    *current = color;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Barra de tinta sobre la paleta (como en FigJam): tipo de lápiz, grosor y colores Catppuccin.
+    fn ink_bar(&mut self, ctx: &egui::Context, view: Rect) {
+        let anchor = if self.cv.palette_rect.is_positive() {
+            self.cv.palette_rect.center_top() - vec2(0.0, 8.0)
+        } else {
+            view.center_bottom() - vec2(0.0, 80.0)
+        };
+        let tool = self.cv.tool;
+        let hl = tool == Tool::Highlighter;
+        let prefs = if hl { self.cv.highlighter } else { self.cv.pen };
+        let (colors, widths): (&[(&str, [u8; 4])], [f32; 3]) = if hl {
+            (&CAT_HIGHLIGHT, HIGHLIGHT_WIDTHS)
+        } else {
+            (&CAT_INK, PEN_WIDTHS)
+        };
+        let mut new_tool = None;
+        let mut new_prefs = prefs;
+        egui::Area::new(egui::Id::unique("ink_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .show(ctx, |ui| {
+                floating_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
+                        for (t, icon, tip) in [
+                            (Tool::Pen, Icon::Pen, "Lápiz — P"),
+                            (Tool::Highlighter, Icon::Highlighter, "Resaltador — M"),
+                            (Tool::Eraser, Icon::Eraser, "Borrador — E"),
+                        ] {
+                            if tool_button(ui, icon, tool == t, "", tip).clicked() {
+                                new_tool = Some(t);
+                            }
+                        }
+                        if tool == Tool::Eraser {
+                            return;
+                        }
+                        divider(ui);
+                        for (w, tip) in widths.iter().zip(["Fino", "Medio", "Grueso"]) {
+                            let col = to_color([
+                                prefs.color[0],
+                                prefs.color[1],
+                                prefs.color[2],
+                                if hl { 150 } else { 255 },
+                            ]);
+                            let sel = (prefs.width - w).abs() < 0.01;
+                            let r = option_button(ui, sel, tip, |p, r, _| {
+                                let rad = if hl { w / 3.2 } else { w / 1.4 + 1.5 };
+                                p.circle_filled(r.center(), rad, col);
+                            });
+                            if r.clicked() {
+                                new_prefs.width = *w;
+                            }
+                        }
+                        divider(ui);
+                        for (name, c) in colors {
+                            if color_dot(ui, to_color(*c), prefs.color == *c, hl)
+                                .on_hover_text(*name)
+                                .clicked()
+                            {
+                                new_prefs.color = *c;
+                            }
+                        }
+                        let mut col = to_color(prefs.color);
+                        if ui
+                            .color_edit_button_srgba(&mut col)
+                            .on_hover_text("Otro color")
+                            .changed()
+                        {
+                            new_prefs.color = col.to_srgba_unmultiplied();
+                            new_prefs.color[3] = 255;
+                        }
+                    });
+                });
+            });
+        if let Some(t) = new_tool {
+            self.set_tool(t);
+        }
+        if hl {
+            self.cv.highlighter = new_prefs;
+        } else if tool == Tool::Pen {
+            self.cv.pen = new_prefs;
+        }
     }
 
     /// Panel de propiedades (derecha), visible al dibujar o con figuras/tinta seleccionadas.
@@ -1460,10 +2898,26 @@ impl TwoNote {
         let has_sel = !self.cv.selection.is_empty();
         let tool = self.cv.tool;
         let shape_ui = has_shapes || tool.shape_kind().is_some();
-        if !(shape_ui || has_ink || tool.uses_style() || has_sel) {
+        let art_target = self.artistic_target();
+        let art_ui = art_target.is_some() || tool == Tool::Artistic;
+        // Valores mostrados: los del texto artístico elegido, o los de la herramienta.
+        let (art_size, art_color, art_bold) = art_target
+            .and_then(|id| self.page().elements.iter().find(|e| e.id == id))
+            .and_then(|e| match &e.body {
+                Body::Artistic {
+                    size, color, bold, ..
+                } => Some((*size, *color, *bold)),
+                _ => None,
+            })
+            .unwrap_or((self.cv.art_size, self.cv.style.stroke, self.cv.art_bold));
+        // El texto en edición no está en la selección: se le aplican los cambios aparte.
+        let art_extra = art_target.filter(|id| !self.cv.selection.contains(id));
+        if !(shape_ui || has_ink || tool.uses_style() || has_sel || art_ui) {
             return;
         }
-        let closed = sel_kinds.iter().any(|b| matches!(b, Body::Shape(s) if !s.kind.is_linear()))
+        let closed = sel_kinds
+            .iter()
+            .any(|b| matches!(b, Body::Shape(s) if !s.kind.is_linear()))
             || matches!(tool, Tool::Rect | Tool::Diamond | Tool::Ellipse);
         let style_ui = shape_ui || has_ink || tool.uses_style();
 
@@ -1486,6 +2940,57 @@ impl TwoNote {
                 floating_frame().show(ui, |ui| {
                     ui.set_width(196.0);
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    if art_ui {
+                        section_label(ui, "Texto artístico");
+                        ui.horizontal(|ui| {
+                            for c in STROKE_COLORS {
+                                if swatch(ui, Some(to_color(c)), art_color == c).clicked() {
+                                    change = Some(StyleChange::Stroke(c));
+                                }
+                            }
+                            let mut col = to_color(art_color);
+                            if ui.color_edit_button_srgba(&mut col).changed() {
+                                change = Some(StyleChange::Stroke(col.to_srgba_unmultiplied()));
+                            }
+                        });
+                        section_label(ui, "Tamaño de letra");
+                        let mut sz = art_size;
+                        let r = ui.add(
+                            egui::Slider::new(&mut sz, ARTISTIC_MIN..=ARTISTIC_MAX)
+                                .logarithmic(true)
+                                .max_decimals(0)
+                                .suffix(" pt"),
+                        );
+                        if r.changed() {
+                            change = Some(StyleChange::FontSize(sz.round()));
+                        }
+                        ui.horizontal(|ui| {
+                            for pt in [24.0, 48.0, 72.0, 120.0] {
+                                let sel = (art_size - pt).abs() < 0.5;
+                                let label = RichText::new(format!("{pt:.0}")).color(if sel {
+                                    ACCENT
+                                } else {
+                                    LABEL
+                                });
+                                if ui
+                                    .add(egui::Button::new(label).fill(theme::FIELD))
+                                    .clicked()
+                                {
+                                    change = Some(StyleChange::FontSize(pt));
+                                }
+                            }
+                            let b = RichText::new("B")
+                                .font(font(13.0, W::Semibold))
+                                .color(if art_bold { ACCENT } else { LABEL });
+                            if ui
+                                .add(egui::Button::new(b).fill(theme::FIELD).selected(art_bold))
+                                .on_hover_text("Negrita")
+                                .clicked()
+                            {
+                                change = Some(StyleChange::Bold(!art_bold));
+                            }
+                        });
+                    }
                     if style_ui {
                         section_label(ui, "Trazo");
                         ui.horizontal(|ui| {
@@ -1503,23 +3008,33 @@ impl TwoNote {
                     if closed {
                         section_label(ui, "Fondo");
                         ui.horizontal(|ui| {
-                            if swatch(ui, None, st.background.is_none()).on_hover_text("Transparente").clicked() {
+                            if swatch(ui, None, st.background.is_none())
+                                .on_hover_text("Transparente")
+                                .clicked()
+                            {
                                 change = Some(StyleChange::Background(None));
                             }
                             for c in BG_COLORS {
-                                if swatch(ui, Some(to_color(c)), st.background == Some(c)).clicked() {
+                                if swatch(ui, Some(to_color(c)), st.background == Some(c)).clicked()
+                                {
                                     change = Some(StyleChange::Background(Some(c)));
                                 }
                             }
                             let mut col = st.background.map_or(Color32::WHITE, to_color);
                             if ui.color_edit_button_srgba(&mut col).changed() {
-                                change = Some(StyleChange::Background(Some(col.to_srgba_unmultiplied())));
+                                change = Some(StyleChange::Background(Some(
+                                    col.to_srgba_unmultiplied(),
+                                )));
                             }
                         });
                         if st.background.is_some() {
                             section_label(ui, "Relleno");
                             ui.horizontal(|ui| {
-                                for (f, tip) in [(Fill::Hachure, "Rayado"), (Fill::CrossHatch, "Cruzado"), (Fill::Solid, "Sólido")] {
+                                for (f, tip) in [
+                                    (Fill::Hachure, "Rayado"),
+                                    (Fill::CrossHatch, "Cruzado"),
+                                    (Fill::Solid, "Sólido"),
+                                ] {
                                     let r = option_button(ui, st.fill == f, tip, |p, r, col| {
                                         let sq = r.shrink(7.0);
                                         match f {
@@ -1527,12 +3042,29 @@ impl TwoNote {
                                                 p.rect_filled(sq, 2.0, col);
                                             }
                                             _ => {
-                                                p.rect_stroke(sq, 2.0, egui::Stroke::new(1.2, col), egui::StrokeKind::Middle);
+                                                p.rect_stroke(
+                                                    sq,
+                                                    2.0,
+                                                    egui::Stroke::new(1.2, col),
+                                                    egui::StrokeKind::Middle,
+                                                );
                                                 for k in 0..4 {
                                                     let x = sq.left() + 3.0 + k as f32 * 4.0;
-                                                    p.line_segment([pos2(x, sq.bottom() - 1.0), pos2(x + 5.0, sq.top() + 1.0)], egui::Stroke::new(1.0, col));
+                                                    p.line_segment(
+                                                        [
+                                                            pos2(x, sq.bottom() - 1.0),
+                                                            pos2(x + 5.0, sq.top() + 1.0),
+                                                        ],
+                                                        egui::Stroke::new(1.0, col),
+                                                    );
                                                     if f == Fill::CrossHatch {
-                                                        p.line_segment([pos2(x, sq.top() + 1.0), pos2(x + 5.0, sq.bottom() - 1.0)], egui::Stroke::new(1.0, col));
+                                                        p.line_segment(
+                                                            [
+                                                                pos2(x, sq.top() + 1.0),
+                                                                pos2(x + 5.0, sq.bottom() - 1.0),
+                                                            ],
+                                                            egui::Stroke::new(1.0, col),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1549,9 +3081,20 @@ impl TwoNote {
                         section_label(ui, "Grosor");
                         ui.horizontal(|ui| {
                             for (w, tip) in WIDTHS.iter().zip(["Fino", "Grueso", "Muy grueso"]) {
-                                let r = option_button(ui, (st.width - w).abs() < 0.01, tip, |p, r, col| {
-                                    p.line_segment([r.left_center() + vec2(7.0, 0.0), r.right_center() - vec2(7.0, 0.0)], egui::Stroke::new(*w, col));
-                                });
+                                let r = option_button(
+                                    ui,
+                                    (st.width - w).abs() < 0.01,
+                                    tip,
+                                    |p, r, col| {
+                                        p.line_segment(
+                                            [
+                                                r.left_center() + vec2(7.0, 0.0),
+                                                r.right_center() - vec2(7.0, 0.0),
+                                            ],
+                                            egui::Stroke::new(*w, col),
+                                        );
+                                    },
+                                );
                                 if r.clicked() {
                                     change = Some(StyleChange::Width(*w));
                                 }
@@ -1561,16 +3104,27 @@ impl TwoNote {
                     if shape_ui {
                         section_label(ui, "Tipo de línea");
                         ui.horizontal(|ui| {
-                            for (d, tip) in [(Dash::Solid, "Continua"), (Dash::Dashed, "Discontinua"), (Dash::Dotted, "Punteada")] {
+                            for (d, tip) in [
+                                (Dash::Solid, "Continua"),
+                                (Dash::Dashed, "Discontinua"),
+                                (Dash::Dotted, "Punteada"),
+                            ] {
                                 let r = option_button(ui, st.dash == d, tip, |p, r, col| {
-                                    let pts = [r.left_center() + vec2(6.0, 0.0), r.right_center() - vec2(6.0, 0.0)];
+                                    let pts = [
+                                        r.left_center() + vec2(6.0, 0.0),
+                                        r.right_center() - vec2(6.0, 0.0),
+                                    ];
                                     let stroke = egui::Stroke::new(1.6, col);
                                     match d {
                                         Dash::Solid => {
                                             p.line_segment(pts, stroke);
                                         }
-                                        Dash::Dashed => p.extend(egui::Shape::dashed_line(&pts, stroke, 4.0, 3.0)),
-                                        Dash::Dotted => p.extend(egui::Shape::dotted_line(&pts, col, 4.0, 1.0)),
+                                        Dash::Dashed => p.extend(egui::Shape::dashed_line(
+                                            &pts, stroke, 4.0, 3.0,
+                                        )),
+                                        Dash::Dotted => {
+                                            p.extend(egui::Shape::dotted_line(&pts, col, 4.0, 1.0))
+                                        }
                                     }
                                 });
                                 if r.clicked() {
@@ -1587,7 +3141,8 @@ impl TwoNote {
                                         .map(|k| {
                                             let t = k as f32 / n as f32;
                                             let x = r.left() + 6.0 + t * (r.width() - 12.0);
-                                            let y = r.center().y + (t * 9.0).sin() * lvl as f32 * 1.6;
+                                            let y =
+                                                r.center().y + (t * 9.0).sin() * lvl as f32 * 1.6;
                                             pos2(x, y)
                                         })
                                         .collect();
@@ -1600,7 +3155,11 @@ impl TwoNote {
                         });
                         section_label(ui, "Opacidad");
                         let mut op = st.opacity;
-                        let r = ui.add(egui::Slider::new(&mut op, 10..=100).show_value(true).suffix(" %"));
+                        let r = ui.add(
+                            egui::Slider::new(&mut op, 10..=100)
+                                .show_value(true)
+                                .suffix(" %"),
+                        );
                         if r.changed() {
                             change = Some(StyleChange::Opacity(op));
                         }
@@ -1612,17 +3171,29 @@ impl TwoNote {
                                 (0, "Al frente", "Ctrl+Shift+]"),
                                 (1, "Atrás", "Ctrl+Shift+["),
                             ] {
-                                if ui.add(egui::Button::new(label).fill(theme::FIELD)).on_hover_text(tip).clicked() {
+                                if ui
+                                    .add(egui::Button::new(label).fill(theme::FIELD))
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
                                     action = Some(a);
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.add(egui::Button::new("Duplicar").fill(theme::FIELD)).on_hover_text("Ctrl+D").clicked() {
+                            if ui
+                                .add(egui::Button::new("Duplicar").fill(theme::FIELD))
+                                .on_hover_text("Ctrl+D")
+                                .clicked()
+                            {
                                 action = Some(2);
                             }
                             let del = RichText::new("Borrar").color(Color32::from_rgb(224, 49, 49));
-                            if ui.add(egui::Button::new(del).fill(theme::FIELD)).on_hover_text("Supr").clicked() {
+                            if ui
+                                .add(egui::Button::new(del).fill(theme::FIELD))
+                                .on_hover_text("Supr")
+                                .clicked()
+                            {
                                 action = Some(3);
                             }
                         });
@@ -1631,10 +3202,10 @@ impl TwoNote {
             });
 
         if let Some(ch) = change {
-            if has_sel {
+            if has_sel || art_extra.is_some() {
                 self.checkpoint();
             }
-            self.apply_style(ch);
+            self.apply_style(ch, art_extra);
         }
         match action {
             Some(0) => self.reorder(true),
@@ -1653,18 +3224,28 @@ fn floating_frame() -> egui::Frame {
         .fill(Color32::WHITE)
         .corner_radius(14)
         .stroke(egui::Stroke::new(1.0, SEPARATOR))
-        .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(34) })
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 22,
+            spread: 0,
+            color: Color32::from_black_alpha(34),
+        })
         .inner_margin(Margin::symmetric(8, 6))
 }
 
 fn divider(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(9.0, 26.0), Sense::hover());
-    ui.painter().vline(r.center().x, r.y_range(), egui::Stroke::new(1.0, SEPARATOR));
+    ui.painter()
+        .vline(r.center().x, r.y_range(), egui::Stroke::new(1.0, SEPARATOR));
 }
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
-    ui.label(RichText::new(text).font(font(11.5, W::Medium)).color(SECONDARY));
+    ui.label(
+        RichText::new(text)
+            .font(font(11.5, W::Medium))
+            .color(SECONDARY),
+    );
 }
 
 /// Botón de herramienta con su atajo en pequeño, como en Excalidraw.
@@ -1680,7 +3261,13 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, selected: bool, key: &str, tip: &s
     ui.painter().rect_filled(rect, 8.0, bg);
     let col = if selected { ACCENT } else { theme::ICON };
     theme::paint_icon(ui.painter(), rect.translate(vec2(0.0, -1.5)), icon, col);
-    ui.painter().text(rect.right_bottom() - vec2(4.0, 2.0), egui::Align2::RIGHT_BOTTOM, key, font(8.5, W::Medium), TERTIARY);
+    ui.painter().text(
+        rect.right_bottom() - vec2(4.0, 2.0),
+        egui::Align2::RIGHT_BOTTOM,
+        key,
+        font(8.5, W::Medium),
+        TERTIARY,
+    );
     resp.on_hover_text(tip)
 }
 
@@ -1694,18 +3281,57 @@ fn swatch(ui: &mut egui::Ui, color: Option<Color32>, selected: bool) -> Response
         }
         None => {
             ui.painter().rect_filled(r, 5.0, Color32::WHITE);
-            ui.painter().line_segment([r.left_bottom() + vec2(3.0, -3.0), r.right_top() + vec2(-3.0, 3.0)], egui::Stroke::new(1.5, Color32::from_rgb(224, 49, 49)));
+            ui.painter().line_segment(
+                [
+                    r.left_bottom() + vec2(3.0, -3.0),
+                    r.right_top() + vec2(-3.0, 3.0),
+                ],
+                egui::Stroke::new(1.5, Color32::from_rgb(224, 49, 49)),
+            );
         }
     }
-    ui.painter().rect_stroke(r, 5.0, egui::Stroke::new(1.0, Color32::from_black_alpha(30)), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        r,
+        5.0,
+        egui::Stroke::new(1.0, Color32::from_black_alpha(30)),
+        egui::StrokeKind::Inside,
+    );
     if selected {
-        ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.8, ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.8, ACCENT),
+            egui::StrokeKind::Inside,
+        );
     }
     resp
 }
 
+/// Muestra de color redonda de la barra de tinta. Con `soft` se ve como un resaltador.
+fn color_dot(ui: &mut egui::Ui, color: Color32, selected: bool, soft: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 30.0), Sense::click());
+    let c = rect.center();
+    let grow = if resp.hovered() { 1.0 } else { 0.0 };
+    if selected {
+        ui.painter()
+            .circle_stroke(c, 12.0, egui::Stroke::new(2.0, color));
+    }
+    let fill = if soft {
+        color.gamma_multiply(0.75)
+    } else {
+        color
+    };
+    ui.painter().circle_filled(c, 8.5 + grow, fill);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 /// Botón de opción con vista previa dibujada.
-fn option_button(ui: &mut egui::Ui, selected: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> Response {
+fn option_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    tip: &str,
+    paint: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 30.0), Sense::click());
     let bg = if selected {
         ACCENT.gamma_multiply(0.14)
@@ -1729,6 +3355,14 @@ mod tests {
         let r = resize_box(start, Handle::Se, pos2(200.0, 60.0), true);
         assert!((r.width() / r.height() - 2.0).abs() < 1e-3);
         assert_eq!(r.min, pos2(0.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_steps() {
+        assert_eq!(next_zoom_step(1.0, true), 1.25);
+        assert_eq!(next_zoom_step(1.1, false), 1.0);
+        assert_eq!(next_zoom_step(ZOOM_MAX, true), ZOOM_MAX);
+        assert_eq!(next_zoom_step(ZOOM_MIN, false), ZOOM_MIN);
     }
 
     #[test]

@@ -111,7 +111,7 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
-            stroke: [30, 30, 30, 255],
+            stroke: [30, 30, 46, 255],
             background: None,
             fill: Fill::Hachure,
             width: 2.0,
@@ -131,6 +131,15 @@ pub struct Shape {
     pub style: Style,
     /// Semilla para que el trazo «a mano» sea estable entre fotogramas.
     pub seed: u32,
+    /// Conectores (línea o flecha, como en FigJam): elemento al que está pegado cada extremo.
+    /// El extremo se recalcula para que siga al elemento cuando este se mueve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_a: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_b: Option<u64>,
+    /// Ruta ortogonal recalculada para conectores enlazados (incluye los dos extremos).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<[f32; 2]>,
 }
 
 // ---------- Elementos ----------
@@ -154,6 +163,25 @@ pub enum Body {
         width: f32,
     },
     Shape(Shape),
+    /// Texto artístico (como en Affinity): una sola tipografía a un tamaño libre, sin ajuste
+    /// de línea. Al redimensionarlo escala la letra en vez de cambiar el ancho.
+    Artistic {
+        pos: [f32; 2],
+        /// Tamaño de la letra en puntos.
+        size: f32,
+        text: String,
+        color: [u8; 4],
+        #[serde(default)]
+        bold: bool,
+    },
+    /// Marco de sección del lienzo. `members` guarda los IDs de elementos cuyo centro está dentro.
+    Section {
+        rect: [f32; 4],
+        title: String,
+        color: [u8; 4],
+        #[serde(default)]
+        members: Vec<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -161,6 +189,22 @@ pub struct Element {
     #[serde(default)]
     pub id: u64,
     pub body: Body,
+}
+
+pub const ARTISTIC_MIN: f32 = 6.0;
+pub const ARTISTIC_MAX: f32 = 600.0;
+pub const ARTISTIC_DEFAULT: f32 = 48.0;
+
+/// Tamaño aproximado de un texto artístico antes de pintarlo.
+pub fn artistic_estimate(text: &str, size: f32) -> Vec2 {
+    let cols = text
+        .lines()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let rows = text.split('\n').count().max(1);
+    vec2(cols as f32 * size * 0.55, rows as f32 * size * 1.25) + 2.0 * TEXT_PAD
 }
 
 fn p(a: [f32; 2]) -> Pos2 {
@@ -172,10 +216,33 @@ impl Element {
         matches!(self.body, Body::Text { .. })
     }
 
-    /// Caja envolvente en coordenadas de página. `text_h` es el alto del texto (si es texto).
-    pub fn bbox(&self, text_h: f32) -> Rect {
+    pub fn is_artistic(&self) -> bool {
+        matches!(self.body, Body::Artistic { .. })
+    }
+
+    /// Elementos que se editan escribiendo (texto normal y artístico).
+    pub fn is_editable(&self) -> bool {
+        self.is_text() || self.is_artistic()
+    }
+
+    /// Caja envolvente en coordenadas de página. `measured` es el tamaño del texto pintado en
+    /// el último fotograma (para el texto normal solo cuenta el alto); si es cero, se estima.
+    pub fn bbox(&self, measured: Vec2) -> Rect {
         match &self.body {
-            Body::Text { pos, width, .. } => Rect::from_min_size(p(*pos), vec2(*width, text_h)),
+            Body::Text { pos, width, .. } => Rect::from_min_size(p(*pos), vec2(*width, measured.y)),
+            Body::Artistic {
+                pos, size, text, ..
+            } => {
+                let sz = if measured.x > 0.0 {
+                    measured
+                } else {
+                    artistic_estimate(text, *size)
+                };
+                Rect::from_min_size(p(*pos), sz)
+            }
+            Body::Section { rect, .. } => {
+                Rect::from_min_size(p([rect[0], rect[1]]), vec2(rect[2], rect[3]))
+            }
             Body::Image { pos, size, .. } => Rect::from_min_size(p(*pos), vec2(size[0], size[1])),
             Body::Ink { points, width, .. } => {
                 let r = Rect::from_points(&points.iter().map(|q| p(*q)).collect::<Vec<_>>());
@@ -188,7 +255,13 @@ impl Element {
     pub fn translate(&mut self, d: Vec2) {
         let mv = |q: &mut [f32; 2]| *q = [q[0] + d.x, q[1] + d.y];
         match &mut self.body {
-            Body::Text { pos, .. } | Body::Image { pos, .. } => mv(pos),
+            Body::Text { pos, .. } | Body::Image { pos, .. } | Body::Artistic { pos, .. } => {
+                mv(pos)
+            }
+            Body::Section { rect, .. } => {
+                rect[0] += d.x;
+                rect[1] += d.y;
+            }
             Body::Ink { points, .. } => points.iter_mut().for_each(mv),
             Body::Shape(s) => {
                 mv(&mut s.a);
@@ -197,12 +270,24 @@ impl Element {
         }
     }
 
-    /// Lleva el elemento de la caja `from` a la caja `to` (escalado). El texto solo cambia de ancho.
+    /// Lleva el elemento de la caja `from` a la caja `to` (escalado). El texto solo cambia de ancho;
+    /// el texto artístico cambia el tamaño de la letra según el alto.
     pub fn map_box(&mut self, from: Rect, to: Rect) {
-        let sx = if from.width() > 0.01 { to.width() / from.width() } else { 1.0 };
-        let sy = if from.height() > 0.01 { to.height() / from.height() } else { 1.0 };
+        let sx = if from.width() > 0.01 {
+            to.width() / from.width()
+        } else {
+            1.0
+        };
+        let sy = if from.height() > 0.01 {
+            to.height() / from.height()
+        } else {
+            1.0
+        };
         let map = |q: &mut [f32; 2]| {
-            *q = [to.min.x + (q[0] - from.min.x) * sx, to.min.y + (q[1] - from.min.y) * sy];
+            *q = [
+                to.min.x + (q[0] - from.min.x) * sx,
+                to.min.y + (q[1] - from.min.y) * sy,
+            ];
         };
         match &mut self.body {
             Body::Text { pos, width, .. } => {
@@ -212,6 +297,18 @@ impl Element {
             Body::Image { pos, size, .. } => {
                 *pos = [to.min.x, to.min.y];
                 *size = [to.width().max(8.0), to.height().max(8.0)];
+            }
+            Body::Artistic { pos, size, .. } => {
+                *pos = [to.min.x, to.min.y];
+                *size = (*size * sy).clamp(ARTISTIC_MIN, ARTISTIC_MAX);
+            }
+            Body::Section { rect, .. } => {
+                *rect = [
+                    to.min.x,
+                    to.min.y,
+                    to.width().max(120.0),
+                    to.height().max(80.0),
+                ];
             }
             Body::Ink { points, .. } => points.iter_mut().for_each(map),
             Body::Shape(s) => {
@@ -290,30 +387,36 @@ impl Page {
     /// Pasa los campos antiguos a `elements`, manteniendo el apilado de antes:
     /// imágenes abajo, tinta en medio, texto encima.
     pub fn migrate(&mut self) {
-        let images = std::mem::take(&mut self.images).into_iter().map(|im| Element {
-            id: im.id,
-            body: Body::Image {
-                file: im.file,
-                pos: im.pos,
-                size: im.size,
-            },
-        });
-        let ink = std::mem::take(&mut self.strokes).into_iter().map(|s| Element {
-            id: 0,
-            body: Body::Ink {
-                points: s.points,
-                color: s.color,
-                width: s.width,
-            },
-        });
-        let text = std::mem::take(&mut self.blocks).into_iter().map(|b| Element {
-            id: b.id,
-            body: Body::Text {
-                pos: b.pos,
-                width: b.width,
-                text: b.text,
-            },
-        });
+        let images = std::mem::take(&mut self.images)
+            .into_iter()
+            .map(|im| Element {
+                id: im.id,
+                body: Body::Image {
+                    file: im.file,
+                    pos: im.pos,
+                    size: im.size,
+                },
+            });
+        let ink = std::mem::take(&mut self.strokes)
+            .into_iter()
+            .map(|s| Element {
+                id: 0,
+                body: Body::Ink {
+                    points: s.points,
+                    color: s.color,
+                    width: s.width,
+                },
+            });
+        let text = std::mem::take(&mut self.blocks)
+            .into_iter()
+            .map(|b| Element {
+                id: b.id,
+                body: Body::Text {
+                    pos: b.pos,
+                    width: b.width,
+                    text: b.text,
+                },
+            });
         let migrated: Vec<Element> = images.chain(ink).chain(text).collect();
         if !migrated.is_empty() {
             let mut all = migrated;
@@ -324,7 +427,7 @@ impl Page {
 
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.elements.iter().filter_map(|e| match &e.body {
-            Body::Text { text, .. } => Some(text.as_str()),
+            Body::Text { text, .. } | Body::Artistic { text, .. } => Some(text.as_str()),
             _ => None,
         })
     }
@@ -426,7 +529,11 @@ mod tests {
         let page: Page = serde_json::from_str(json).unwrap();
         let mut books = vec![Notebook {
             name: "n".into(),
-            sections: vec![Section { name: "s".into(), color: [0, 0, 0], pages: vec![page] }],
+            sections: vec![Section {
+                name: "s".into(),
+                color: [0, 0, 0],
+                pages: vec![page],
+            }],
             collapsed: false,
         }];
         let next = prepare_books(&mut books);
@@ -454,9 +561,42 @@ mod tests {
                 b: [10.0, 10.0],
                 style: Style::default(),
                 seed: 1,
+                bind_a: None,
+                bind_b: None,
+                route: Vec::new(),
             }),
         };
-        e.map_box(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Rect::from_min_max(pos2(5.0, 5.0), pos2(25.0, 15.0)));
-        assert_eq!(e.bbox(0.0), Rect::from_min_max(pos2(5.0, 5.0), pos2(25.0, 15.0)));
+        e.map_box(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)),
+            Rect::from_min_max(pos2(5.0, 5.0), pos2(25.0, 15.0)),
+        );
+        assert_eq!(
+            e.bbox(Vec2::ZERO),
+            Rect::from_min_max(pos2(5.0, 5.0), pos2(25.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn artistic_resize_scales_font() {
+        let mut e = Element {
+            id: 1,
+            body: Body::Artistic {
+                pos: [0.0, 0.0],
+                size: 40.0,
+                text: "Hola".into(),
+                color: [0, 0, 0, 255],
+                bold: false,
+            },
+        };
+        e.map_box(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 50.0)),
+            Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, 100.0)),
+        );
+        assert!(
+            matches!(e.body, Body::Artistic { size, pos: [10.0, 10.0], .. } if (size - 80.0).abs() < 1e-3)
+        );
+        // Se lee aunque falte `bold` (campo opcional).
+        let json = r#"{"id":2,"body":{"type":"artistic","pos":[0,0],"size":30,"text":"x","color":[0,0,0,255]}}"#;
+        assert!(serde_json::from_str::<Element>(json).unwrap().is_artistic());
     }
 }

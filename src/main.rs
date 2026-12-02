@@ -8,7 +8,7 @@ mod theme;
 
 use canvas::{CanvasState, Tool};
 use chrono::{Datelike, Local, TimeZone, Timelike};
-use eframe::egui::{self, pos2, vec2, Color32, Margin, Pos2, Rect, RichText, Sense};
+use eframe::egui::{self, pos2, vec2, Color32, Margin, Pos2, Rect, RichText, Sense, Vec2};
 use model::*;
 use richtext::Fmt;
 use std::path::PathBuf;
@@ -34,6 +34,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::setup_fonts(&cc.egui_ctx);
+            // Ctrl +/−/0 hacen zoom del lienzo, no de toda la interfaz.
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(TwoNote::load()))
         }),
@@ -102,7 +104,7 @@ pub fn content_bottom(page: &Page) -> f32 {
         .iter()
         .map(|e| match &e.body {
             Body::Text { pos, text, .. } => pos[1] + 26.0 * text.lines().count().max(1) as f32,
-            _ => e.bbox(0.0).bottom(),
+            _ => e.bbox(Vec2::ZERO).bottom(),
         })
         .fold(0.0, f32::max)
 }
@@ -275,7 +277,7 @@ fn page_preview(page: &Page) -> String {
         .elements
         .iter()
         .filter_map(|e| match &e.body {
-            Body::Text { pos, text, .. } => Some((pos, text.as_str())),
+            Body::Text { pos, text, .. } | Body::Artistic { pos, text, .. } => Some((pos, text.as_str())),
             _ => None,
         })
         .collect();
@@ -458,7 +460,7 @@ impl TwoNote {
     /// Posición (en la página) bajo el puntero, si está sobre el editor.
     fn pointer_on_page(&self, ctx: &egui::Context) -> Option<Pos2> {
         let p = ctx.input(|i| i.pointer.hover_pos())?;
-        self.editor_view.contains(p).then(|| (p - self.cv.origin).to_pos2())
+        self.editor_view.contains(p).then(|| self.cv.to_page(p))
     }
 
     /// Añade una imagen ya guardada a la página actual.
@@ -987,6 +989,7 @@ impl TwoNote {
             .show(ui, |ui| {
                 let view = ui.max_rect();
                 self.editor_view = view;
+                self.zoom_input(&ui.ctx().clone(), view);
                 let mut area = egui::ScrollArea::both().auto_shrink(false);
                 if self.cv.pan != egui::Vec2::ZERO {
                     area = area.scroll_offset((self.cv.scroll - self.cv.pan).max(egui::Vec2::ZERO));
@@ -1033,6 +1036,7 @@ impl TwoNote {
                 let ctx = ui.ctx().clone();
                 self.tool_palette(&ctx, view);
                 self.properties_panel(&ctx, view);
+                self.zoom_controls(&ctx, view);
             });
     }
 

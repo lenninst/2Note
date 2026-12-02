@@ -2,7 +2,11 @@
 //! relleno rayado, cruzado o sólido, líneas discontinuas/punteadas y flechas.
 
 use crate::model::{Dash, Fill, Shape, ShapeKind};
-use eframe::egui::{pos2, vec2, Color32, Painter, Pos2, Shape as EShape, Stroke, Vec2};
+use eframe::egui::{
+    emath::TSTransform, pos2, vec2, Color32, Painter, Pos2, Rect, Shape as EShape, Stroke, Vec2,
+};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::f32::consts::{PI, TAU};
 
 /// Generador pseudoaleatorio determinista (xorshift) para que el trazo no «tiemble».
@@ -37,13 +41,22 @@ pub fn outline_polygon(kind: ShapeKind, a: Pos2, b: Pos2) -> Option<Vec<Pos2>> {
     let c = min + (max - min) / 2.0;
     match kind {
         ShapeKind::Rectangle => Some(vec![min, pos2(max.x, min.y), max, pos2(min.x, max.y)]),
-        ShapeKind::Diamond => Some(vec![pos2(c.x, min.y), pos2(max.x, c.y), pos2(c.x, max.y), pos2(min.x, c.y)]),
+        ShapeKind::Diamond => Some(vec![
+            pos2(c.x, min.y),
+            pos2(max.x, c.y),
+            pos2(c.x, max.y),
+            pos2(min.x, c.y),
+        ]),
         ShapeKind::Ellipse => {
             let (rx, ry) = ((max.x - min.x) / 2.0, (max.y - min.y) / 2.0);
-            Some((0..64).map(|i| {
-                let t = i as f32 / 64.0 * TAU;
-                pos2(c.x + rx * t.cos(), c.y + ry * t.sin())
-            }).collect())
+            Some(
+                (0..64)
+                    .map(|i| {
+                        let t = i as f32 / 64.0 * TAU;
+                        pos2(c.x + rx * t.cos(), c.y + ry * t.sin())
+                    })
+                    .collect(),
+            )
         }
         ShapeKind::Line | ShapeKind::Arrow => None,
     }
@@ -94,7 +107,10 @@ fn rough_line(rng: &mut Rng, a: Pos2, b: Pos2, roughness: f32, overlay: bool) ->
 
 /// Dos pasadas por segmento, como el doble trazo característico de Excalidraw.
 fn rough_segment(rng: &mut Rng, a: Pos2, b: Pos2, roughness: f32) -> Vec<Vec<Pos2>> {
-    vec![rough_line(rng, a, b, roughness, false), rough_line(rng, a, b, roughness, true)]
+    vec![
+        rough_line(rng, a, b, roughness, false),
+        rough_line(rng, a, b, roughness, true),
+    ]
 }
 
 fn rough_ellipse(rng: &mut Rng, c: Pos2, rx: f32, ry: f32, roughness: f32) -> Vec<Vec<Pos2>> {
@@ -135,6 +151,166 @@ fn smooth(pts: &[Pos2], iterations: usize) -> Vec<Pos2> {
     cur
 }
 
+/// Busca una ruta ortogonal corta alrededor de los obstáculos y penaliza giros innecesarios.
+pub fn route_orthogonal(a: Pos2, b: Pos2, obstacles: &[Rect], clearance: f32) -> Vec<Pos2> {
+    let corridor = Rect::from_two_pos(a, b).expand(220.0);
+    let relevant: Vec<Rect> = obstacles
+        .iter()
+        .copied()
+        .filter(|r| r.expand(clearance).intersects(corridor))
+        .map(|r| r.expand(clearance))
+        .collect();
+    let min_x = relevant
+        .iter()
+        .map(|r| r.left())
+        .fold(a.x.min(b.x), f32::min)
+        - 40.0;
+    let max_x = relevant
+        .iter()
+        .map(|r| r.right())
+        .fold(a.x.max(b.x), f32::max)
+        + 40.0;
+    let min_y = relevant
+        .iter()
+        .map(|r| r.top())
+        .fold(a.y.min(b.y), f32::min)
+        - 40.0;
+    let max_y = relevant
+        .iter()
+        .map(|r| r.bottom())
+        .fold(a.y.max(b.y), f32::max)
+        + 40.0;
+    let mut xs = vec![a.x, b.x, min_x, max_x];
+    let mut ys = vec![a.y, b.y, min_y, max_y];
+    for r in &relevant {
+        xs.extend([r.left(), r.right()]);
+        ys.extend([r.top(), r.bottom()]);
+    }
+    xs.sort_by(f32::total_cmp);
+    ys.sort_by(f32::total_cmp);
+    xs.dedup_by(|x, y| (*x - *y).abs() < 0.1);
+    ys.dedup_by(|x, y| (*x - *y).abs() < 0.1);
+    let (nx, ny) = (xs.len(), ys.len());
+    let node = |ix: usize, iy: usize| ix * ny + iy;
+    let points: Vec<Pos2> = xs
+        .iter()
+        .flat_map(|x| ys.iter().map(move |y| pos2(*x, *y)))
+        .collect();
+    let blocked: Vec<bool> = points
+        .iter()
+        .map(|p| {
+            relevant.iter().any(|r| {
+                p.x > r.left() + 0.01
+                    && p.x < r.right() - 0.01
+                    && p.y > r.top() + 0.01
+                    && p.y < r.bottom() - 0.01
+            })
+        })
+        .collect();
+    let find = |coords: &[f32], v: f32| coords.iter().position(|x| (*x - v).abs() < 0.1).unwrap();
+    let (start, goal) = (
+        node(find(&xs, a.x), find(&ys, a.y)),
+        node(find(&xs, b.x), find(&ys, b.y)),
+    );
+    let clear = |p: Pos2, q: Pos2| {
+        !relevant.iter().any(|r| {
+            if (p.y - q.y).abs() < 0.01 {
+                p.y > r.top() + 0.01
+                    && p.y < r.bottom() - 0.01
+                    && p.x.max(q.x) > r.left() + 0.01
+                    && p.x.min(q.x) < r.right() - 0.01
+            } else {
+                p.x > r.left() + 0.01
+                    && p.x < r.right() - 0.01
+                    && p.y.max(q.y) > r.top() + 0.01
+                    && p.y.min(q.y) < r.bottom() - 0.01
+            }
+        })
+    };
+    let mut costs = vec![i64::MAX; points.len() * 3];
+    let mut previous = vec![None; points.len() * 3];
+    let initial = start * 3;
+    costs[initial] = 0;
+    let start_h = ((a.x - b.x).abs() + (a.y - b.y).abs()) as i64 * 100;
+    let mut heap = BinaryHeap::from([Reverse((start_h, 0_i64, initial))]);
+    let mut finish = None;
+    while let Some(Reverse((_estimate, cost, state))) = heap.pop() {
+        if cost != costs[state] {
+            continue;
+        }
+        let (idx, last_dir) = (state / 3, state % 3);
+        if idx == goal {
+            finish = Some(state);
+            break;
+        }
+        let (ix, iy) = (idx / ny, idx % ny);
+        let mut neighbors = Vec::with_capacity(4);
+        if ix > 0 {
+            neighbors.push((node(ix - 1, iy), 1));
+        }
+        if ix + 1 < nx {
+            neighbors.push((node(ix + 1, iy), 1));
+        }
+        if iy > 0 {
+            neighbors.push((node(ix, iy - 1), 2));
+        }
+        if iy + 1 < ny {
+            neighbors.push((node(ix, iy + 1), 2));
+        }
+        for (next, dir) in neighbors {
+            if (blocked[next] && next != goal) || !clear(points[idx], points[next]) {
+                continue;
+            }
+            let step = (points[idx].distance(points[next]) * 100.0).round() as i64;
+            let turn = if last_dir != 0 && last_dir != dir {
+                2400
+            } else {
+                0
+            };
+            let next_cost = cost + step + turn;
+            let next_state = next * 3 + dir;
+            if next_cost < costs[next_state] {
+                costs[next_state] = next_cost;
+                previous[next_state] = Some(state);
+                let h = (points[next].x - b.x).abs() + (points[next].y - b.y).abs();
+                heap.push(Reverse((
+                    next_cost + (h * 100.0) as i64,
+                    next_cost,
+                    next_state,
+                )));
+            }
+        }
+    }
+    let Some(mut state) = finish else {
+        return vec![a, pos2(a.x, b.y), b];
+    };
+    let mut path = Vec::new();
+    loop {
+        path.push(points[state / 3]);
+        if state == initial {
+            break;
+        }
+        let Some(prev) = previous[state] else {
+            break;
+        };
+        state = prev;
+    }
+    path.reverse();
+    let mut compact: Vec<Pos2> = Vec::new();
+    for p in path {
+        if compact.len() >= 2 {
+            let n = compact.len();
+            let u = compact[n - 1] - compact[n - 2];
+            let v = p - compact[n - 1];
+            if (u.x * v.y - u.y * v.x).abs() < 0.01 {
+                compact.pop();
+            }
+        }
+        compact.push(p);
+    }
+    compact
+}
+
 /// Líneas de rayado (a `angle` radianes, separadas `gap`) recortadas a un polígono convexo.
 fn hachure(poly: &[Pos2], angle: f32, gap: f32) -> Vec<(Pos2, Pos2)> {
     let c = poly.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / poly.len() as f32;
@@ -144,7 +320,9 @@ fn hachure(poly: &[Pos2], angle: f32, gap: f32) -> Vec<(Pos2, Pos2)> {
         pos2(v.x * co - v.y * s + c.x, v.x * s + v.y * co + c.y)
     };
     let r: Vec<Pos2> = poly.iter().map(|p| rot(*p, -angle)).collect();
-    let (min_y, max_y) = r.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+    let (min_y, max_y) = r
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
     let mut out = Vec::new();
     let mut y = min_y + gap / 2.0;
     while y < max_y {
@@ -166,30 +344,50 @@ fn hachure(poly: &[Pos2], angle: f32, gap: f32) -> Vec<(Pos2, Pos2)> {
     out
 }
 
-fn stroke_path(painter: &Painter, pts: Vec<Pos2>, stroke: Stroke, dash: Dash) {
+fn stroke_path(out: &mut Vec<EShape>, pts: Vec<Pos2>, stroke: Stroke, dash: Dash) {
     if pts.len() < 2 {
         return;
     }
     match dash {
         Dash::Solid => {
-            painter.add(EShape::line(pts, stroke));
+            out.push(EShape::line(pts, stroke));
         }
         Dash::Dashed => {
             let w = stroke.width;
-            painter.extend(EShape::dashed_line(&pts, stroke, 6.0 + w * 3.0, 5.0 + w * 2.5));
+            out.extend(EShape::dashed_line(
+                &pts,
+                stroke,
+                6.0 + w * 3.0,
+                5.0 + w * 2.5,
+            ));
         }
         Dash::Dotted => {
             let w = stroke.width;
-            painter.extend(EShape::dotted_line(&pts, stroke.color, 4.0 + w * 2.5, (w * 0.75).max(0.9)));
+            out.extend(EShape::dotted_line(
+                &pts,
+                stroke.color,
+                4.0 + w * 2.5,
+                (w * 0.75).max(0.9),
+            ));
         }
     }
 }
 
-/// Pinta una figura; `origin` desplaza de coordenadas de página a pantalla.
-pub fn paint_shape(painter: &Painter, s: &Shape, origin: Vec2) {
+/// Pinta una figura; `ts` lleva de coordenadas de página a pantalla (desplazamiento y zoom).
+pub fn paint_shape(painter: &Painter, s: &Shape, ts: TSTransform) {
+    let mut shapes = shape_outline(s);
+    for sh in &mut shapes {
+        sh.transform(ts);
+    }
+    painter.extend(shapes);
+}
+
+/// Formas de una figura en coordenadas de página.
+fn shape_outline(s: &Shape) -> Vec<EShape> {
+    let mut out = Vec::new();
     let st = s.style;
-    let a = pos2(s.a[0], s.a[1]) + origin;
-    let b = pos2(s.b[0], s.b[1]) + origin;
+    let a = pos2(s.a[0], s.a[1]);
+    let b = pos2(s.b[0], s.b[1]);
     let stroke_col = rgba(st.stroke, st.opacity);
     let stroke = Stroke::new(st.width, stroke_col);
     let roughness = match st.rough {
@@ -205,7 +403,7 @@ pub fn paint_shape(painter: &Painter, s: &Shape, origin: Vec2) {
         let fill_col = rgba(bg, st.opacity);
         match st.fill {
             Fill::Solid => {
-                painter.add(EShape::convex_polygon(poly.clone(), fill_col, Stroke::NONE));
+                out.push(EShape::convex_polygon(poly.clone(), fill_col, Stroke::NONE));
             }
             Fill::Hachure | Fill::CrossHatch => {
                 let gap = (st.width * 4.0).max(7.0);
@@ -221,7 +419,7 @@ pub fn paint_shape(painter: &Painter, s: &Shape, origin: Vec2) {
                         } else {
                             vec![p, q]
                         };
-                        painter.add(EShape::line(pts, Stroke::new(line_w, fill_col)));
+                        out.push(EShape::line(pts, Stroke::new(line_w, fill_col)));
                     }
                 }
             }
@@ -230,7 +428,9 @@ pub fn paint_shape(painter: &Painter, s: &Shape, origin: Vec2) {
 
     // Contorno.
     let mut paths: Vec<Vec<Pos2>> = Vec::new();
-    if roughness == 0.0 {
+    if s.kind.is_linear() && s.route.len() >= 2 {
+        paths.push(s.route.iter().map(|p| pos2(p[0], p[1])).collect());
+    } else if roughness == 0.0 {
         match &poly {
             Some(poly) => {
                 let mut closed = poly.clone();
@@ -244,26 +444,40 @@ pub fn paint_shape(painter: &Painter, s: &Shape, origin: Vec2) {
             ShapeKind::Ellipse => {
                 let (min, max) = (a.min(b), a.max(b));
                 let c = min + (max - min) / 2.0;
-                paths.extend(rough_ellipse(&mut rng, c, (max.x - min.x) / 2.0, (max.y - min.y) / 2.0, roughness));
+                paths.extend(rough_ellipse(
+                    &mut rng,
+                    c,
+                    (max.x - min.x) / 2.0,
+                    (max.y - min.y) / 2.0,
+                    roughness,
+                ));
             }
             _ => {
                 let pts = poly.clone().unwrap_or_else(|| vec![a, b]);
                 let n = if poly.is_some() { pts.len() } else { 1 };
-                for i in 0..n {
-                    let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
-                    paths.extend(rough_segment(&mut rng, p, q, roughness));
+                if poly.is_some() {
+                    for i in 0..n {
+                        let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+                        paths.extend(rough_segment(&mut rng, p, q, roughness));
+                    }
                 }
             }
         }
     }
     for path in paths {
-        stroke_path(painter, path, stroke, st.dash);
+        stroke_path(&mut out, path, stroke, st.dash);
     }
 
     // Punta de flecha.
     if s.kind == ShapeKind::Arrow && a.distance(b) > 1.0 {
-        let dir = (b - a).normalized();
-        let len = (a.distance(b) * 0.3).min(22.0) + st.width * 1.5;
+        let route = if s.route.len() >= 2 {
+            s.route.iter().map(|p| pos2(p[0], p[1])).collect::<Vec<_>>()
+        } else {
+            vec![a, b]
+        };
+        let dir = (route[route.len() - 1] - route[route.len() - 2]).normalized();
+        let last_run = route[route.len() - 1].distance(route[route.len() - 2]);
+        let len = ((a.distance(b) * 0.3).min(22.0) + st.width * 1.5).min(last_run * 0.8);
         for side in [-1.0_f32, 1.0] {
             let ang = side * 25.0_f32.to_radians() + PI;
             let (sn, cs) = ang.sin_cos();
@@ -271,13 +485,14 @@ pub fn paint_shape(painter: &Painter, s: &Shape, origin: Vec2) {
             let tip = b + back * len;
             if roughness > 0.0 {
                 for path in rough_segment(&mut rng, b, tip, roughness * 0.5) {
-                    painter.add(EShape::line(path, stroke));
+                    out.push(EShape::line(path, stroke));
                 }
             } else {
-                painter.add(EShape::line(vec![b, tip], stroke));
+                out.push(EShape::line(vec![b, tip], stroke));
             }
         }
     }
+    out
 }
 
 /// Distancia aproximada de `p` al trazo de la figura (para seleccionarla con el ratón).
@@ -288,7 +503,16 @@ pub fn distance_to_outline(s: &Shape, p: Pos2) -> f32 {
         Some(poly) => (0..poly.len())
             .map(|i| crate::canvas::dist_to_segment(p, poly[i], poly[(i + 1) % poly.len()]))
             .fold(f32::MAX, f32::min),
-        None => crate::canvas::dist_to_segment(p, a, b),
+        None => {
+            let pts = if s.route.len() >= 2 {
+                s.route.iter().map(|p| pos2(p[0], p[1])).collect::<Vec<_>>()
+            } else {
+                vec![a, b]
+            };
+            pts.windows(2)
+                .map(|w| crate::canvas::dist_to_segment(p, w[0], w[1]))
+                .fold(f32::MAX, f32::min)
+        }
     }
 }
 
@@ -304,7 +528,8 @@ pub fn contains(s: &Shape, p: Pos2) -> bool {
     let mut j = poly.len() - 1;
     for i in 0..poly.len() {
         let (pi, pj) = (poly[i], poly[j]);
-        if (pi.y > p.y) != (pj.y > p.y) && p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x {
+        if (pi.y > p.y) != (pj.y > p.y) && p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x
+        {
             inside = !inside;
         }
         j = i;
@@ -318,12 +543,20 @@ mod tests {
 
     #[test]
     fn hachure_stays_inside_square() {
-        let sq = vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(100.0, 100.0), pos2(0.0, 100.0)];
+        let sq = vec![
+            pos2(0.0, 0.0),
+            pos2(100.0, 0.0),
+            pos2(100.0, 100.0),
+            pos2(0.0, 100.0),
+        ];
         let lines = hachure(&sq, -41.0_f32.to_radians(), 10.0);
         assert!(lines.len() > 5);
         for (p, q) in lines {
             for pt in [p, q] {
-                assert!(pt.x > -0.5 && pt.x < 100.5 && pt.y > -0.5 && pt.y < 100.5, "{pt:?}");
+                assert!(
+                    pt.x > -0.5 && pt.x < 100.5 && pt.y > -0.5 && pt.y < 100.5,
+                    "{pt:?}"
+                );
             }
         }
     }

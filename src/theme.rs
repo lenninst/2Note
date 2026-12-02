@@ -121,10 +121,26 @@ pub fn apply(ctx: &egui::Context) {
         w.noninteractive.fg_stroke = Stroke::new(1.0, LABEL);
         w.noninteractive.corner_radius = CornerRadius::same(8);
         for (wv, weak, fill) in [
-            (&mut w.inactive, Color32::TRANSPARENT, Color32::from_rgb(229, 229, 234)),
-            (&mut w.hovered, Color32::from_black_alpha(12), Color32::from_rgb(220, 220, 226)),
-            (&mut w.active, Color32::from_black_alpha(24), Color32::from_rgb(208, 208, 214)),
-            (&mut w.open, Color32::from_black_alpha(12), Color32::from_rgb(220, 220, 226)),
+            (
+                &mut w.inactive,
+                Color32::TRANSPARENT,
+                Color32::from_rgb(229, 229, 234),
+            ),
+            (
+                &mut w.hovered,
+                Color32::from_black_alpha(12),
+                Color32::from_rgb(220, 220, 226),
+            ),
+            (
+                &mut w.active,
+                Color32::from_black_alpha(24),
+                Color32::from_rgb(208, 208, 214),
+            ),
+            (
+                &mut w.open,
+                Color32::from_black_alpha(12),
+                Color32::from_rgb(220, 220, 226),
+            ),
         ] {
             wv.weak_bg_fill = weak;
             wv.bg_fill = fill;
@@ -163,6 +179,8 @@ pub enum Icon {
     Arrow,
     Line,
     TextTool,
+    ArtisticText,
+    Section,
     Lock { locked: bool },
     Ruled,
 }
@@ -188,7 +206,11 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Trash => {
             line(&[(-7.0, -5.0), (7.0, -5.0)], 1.6, color);
             line(&[(-2.5, -7.5), (2.5, -7.5)], 1.6, color);
-            line(&[(-5.5, -5.0), (-4.5, 7.5), (4.5, 7.5), (5.5, -5.0)], 1.6, color);
+            line(
+                &[(-5.5, -5.0), (-4.5, 7.5), (4.5, 7.5), (5.5, -5.0)],
+                1.6,
+                color,
+            );
             line(&[(-1.6, -2.0), (-1.4, 4.5)], 1.3, color);
             line(&[(1.6, -2.0), (1.4, 4.5)], 1.3, color);
         }
@@ -207,7 +229,12 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Eraser => {
             let rot = egui::emath::Rot2::from_angle(-std::f32::consts::FRAC_PI_4);
             let corner = |x: f32, y: f32| c + rot * vec2(x, y);
-            let pts = vec![corner(-8.0, -3.5), corner(8.0, -3.5), corner(8.0, 3.5), corner(-8.0, 3.5)];
+            let pts = vec![
+                corner(-8.0, -3.5),
+                corner(8.0, -3.5),
+                corner(8.0, 3.5),
+                corner(-8.0, 3.5),
+            ];
             p.add(Shape::closed_line(pts, st));
             p.line_segment([corner(-2.5, -3.5), corner(-2.5, 3.5)], st);
         }
@@ -233,7 +260,11 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Undo | Icon::Redo => {
             // La de rehacer es la de deshacer en espejo.
-            let sx = if matches!(icon, Icon::Redo) { -1.0 } else { 1.0 };
+            let sx = if matches!(icon, Icon::Redo) {
+                -1.0
+            } else {
+                1.0
+            };
             let m = |x: f32, y: f32| pos2(c.x + sx * x, c.y + y);
             let mut pts = vec![m(-5.5, -4.0)];
             for t in 0..=10 {
@@ -242,7 +273,10 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
             pts.push(m(-3.0, 6.0));
             p.add(Shape::line(pts, st));
-            p.add(Shape::line(vec![m(-2.5, -7.0), m(-5.5, -4.0), m(-2.5, -1.0)], st));
+            p.add(Shape::line(
+                vec![m(-2.5, -7.0), m(-5.5, -4.0), m(-2.5, -1.0)],
+                st,
+            ));
         }
         Icon::Text => {
             p.text(c, Align2::CENTER_CENTER, "Aa", font(15.0, W::Medium), color);
@@ -266,10 +300,20 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.rect_stroke(body, 3.0, st, StrokeKind::Middle);
         }
         Icon::Rect => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 12.0)), 2.0, st, StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_center_size(c, vec2(15.0, 12.0)),
+                2.0,
+                st,
+                StrokeKind::Middle,
+            );
         }
         Icon::Diamond => {
-            let pts = vec![c + vec2(0.0, -8.0), c + vec2(8.0, 0.0), c + vec2(0.0, 8.0), c + vec2(-8.0, 0.0)];
+            let pts = vec![
+                c + vec2(0.0, -8.0),
+                c + vec2(8.0, 0.0),
+                c + vec2(0.0, 8.0),
+                c + vec2(-8.0, 0.0),
+            ];
             p.add(Shape::closed_line(pts, st));
         }
         Icon::Ellipse => {
@@ -286,13 +330,53 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(-6.0, -6.0), (6.0, -6.0)], 1.8, color);
             line(&[(0.0, -6.0), (0.0, 7.0)], 1.8, color);
         }
+        Icon::ArtisticText => {
+            // Una «A» grande con una «a» pequeña: texto de tamaño libre.
+            line(&[(-8.0, 7.0), (-2.5, -7.0), (3.0, 7.0)], 1.8, color);
+            line(&[(-5.8, 2.5), (0.8, 2.5)], 1.6, color);
+            p.circle_stroke(c + vec2(6.3, 4.6), 2.4, Stroke::new(1.4, color));
+            line(&[(8.7, 2.0), (8.7, 7.0)], 1.4, color);
+        }
+        Icon::Section => {
+            let r = Rect::from_center_size(c, vec2(17.0, 14.0));
+            p.rect_stroke(r, 2.0, st, StrokeKind::Middle);
+            p.line_segment(
+                [r.left_top(), pos2(r.right(), r.top())],
+                Stroke::new(1.4, color),
+            );
+            p.line_segment(
+                [pos2(r.left(), r.top() + 4.0), pos2(r.left(), r.bottom())],
+                Stroke::new(1.4, color),
+            );
+        }
         Icon::Lock { locked } => {
             let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(12.0, 9.0));
             p.rect_stroke(body, 2.0, st, StrokeKind::Middle);
             if locked {
-                line(&[(-3.5, -2.0), (-3.5, -4.5), (-1.5, -7.0), (1.5, -7.0), (3.5, -4.5), (3.5, -2.0)], 1.5, color);
+                line(
+                    &[
+                        (-3.5, -2.0),
+                        (-3.5, -4.5),
+                        (-1.5, -7.0),
+                        (1.5, -7.0),
+                        (3.5, -4.5),
+                        (3.5, -2.0),
+                    ],
+                    1.5,
+                    color,
+                );
             } else {
-                line(&[(-3.5, -2.0), (-3.5, -4.5), (-1.5, -7.0), (1.5, -7.0), (3.5, -5.0)], 1.5, color);
+                line(
+                    &[
+                        (-3.5, -2.0),
+                        (-3.5, -4.5),
+                        (-1.5, -7.0),
+                        (1.5, -7.0),
+                        (3.5, -5.0),
+                    ],
+                    1.5,
+                    color,
+                );
             }
         }
         Icon::Ruled => {
@@ -306,7 +390,11 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let r = Rect::from_center_size(c, vec2(18.0, 14.0));
             p.rect_stroke(r, 3.0, st, StrokeKind::Middle);
             p.circle_stroke(c + vec2(3.5, -2.5), 1.6, Stroke::new(1.3, color));
-            line(&[(-8.0, 5.0), (-3.0, 0.0), (1.0, 4.0), (3.5, 2.0), (8.0, 6.0)], 1.5, color);
+            line(
+                &[(-8.0, 5.0), (-3.0, 0.0), (1.0, 4.0), (3.5, 2.0), (8.0, 6.0)],
+                1.5,
+                color,
+            );
         }
     }
 }
@@ -351,7 +439,11 @@ pub fn row(ui: &mut Ui, height: f32, selected: bool) -> (Rect, Response) {
 }
 
 /// Texto en una sola línea, recortado con «…» si no cabe.
-pub fn one_line(ctx: &egui::Context, parts: &[(&str, FontId, Color32)], width: f32) -> Arc<egui::Galley> {
+pub fn one_line(
+    ctx: &egui::Context,
+    parts: &[(&str, FontId, Color32)],
+    width: f32,
+) -> Arc<egui::Galley> {
     let mut job = LayoutJob::default();
     for (text, font, color) in parts {
         job.append(text, 0.0, egui::TextFormat::simple(font.clone(), *color));
