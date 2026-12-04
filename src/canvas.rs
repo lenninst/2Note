@@ -267,6 +267,8 @@ pub struct CanvasState {
     spec_edit_checkpointed: bool,
     spec_focus_pending: bool,
     spec_vim_insert: bool,
+    /// Momento del último Esc en el spec (para detectar Esc Esc).
+    spec_last_esc: Option<f64>,
     views: HashMap<u64, TextView>,
     /// Casillas visibles: (rect en página, id del texto, índice crudo, marcada).
     boxes: Vec<(Rect, u64, usize, bool)>,
@@ -314,6 +316,7 @@ impl Default for CanvasState {
             spec_edit_checkpointed: false,
             spec_focus_pending: false,
             spec_vim_insert: false,
+            spec_last_esc: None,
             views: HashMap::new(),
             boxes: Vec::new(),
             links: Vec::new(),
@@ -787,6 +790,9 @@ fn append_spec_inline(
     }
 }
 
+/// Dos Esc separados por menos de esto salen del spec.
+const DOUBLE_ESC_SECS: f64 = 0.5;
+
 /// Alto de la barra de estado del spec (a 100 %).
 const SPEC_STATUS_H: f32 = 22.0;
 
@@ -875,36 +881,6 @@ fn paint_statusline(
         fg,
     );
     block
-}
-
-/// Botón predeterminado al estilo de macOS (Apple HIG): relleno del color de acento del sistema,
-/// texto blanco de 13 pt, esquinas de 6 px, brillo superior sutil y sombra fina. Sin icono ni atajo
-/// visible (los botones de Apple no muestran atajos; va en la ayuda).
-fn save_button(ui: &mut egui::Ui, z: f32) -> Response {
-    let label = ui.painter().layout_no_wrap("Guardar".to_owned(), font(13.0 * z, W::Medium), Color32::WHITE);
-    let size = vec2((label.size().x + 28.0 * z).max(76.0 * z), 28.0 * z);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.is_pointer_button_down_on() {
-        Color32::from_rgb(0, 100, 220)
-    } else if resp.hovered() {
-        Color32::from_rgb(26, 138, 255)
-    } else {
-        ACCENT
-    };
-    let radius = 6.0 * z;
-    let p = ui.painter();
-    p.rect_filled(rect.translate(vec2(0.0, 0.5 * z)), radius, Color32::from_black_alpha(36));
-    p.rect_filled(rect, radius, fill);
-    // Brillo superior: la mitad de arriba un poco más clara, como los botones de macOS.
-    let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.center().y));
-    p.rect_filled(
-        top,
-        egui::CornerRadius { nw: radius as u8, ne: radius as u8, sw: 0, se: 0 },
-        Color32::from_white_alpha(14),
-    );
-    p.galley(rect.center() - label.size() / 2.0, label, Color32::WHITE);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Guardar y cerrar · Ctrl+S guarda sin cerrar")
 }
 
 /// Posición relativa del cursor en el documento (0 = inicio, 1 = final), para la barra de progreso.
@@ -2219,6 +2195,14 @@ impl TwoNote {
             markdown.clone(),
             *vim_mode,
         );
+        // Esc Esc sale del cuadro (en vim, el primer Esc vuelve a NORMAL). Se mira antes que vim,
+        // que en modo NORMAL se queda con todas las teclas.
+        let (esc, now) = ctx.input(|i| (i.key_pressed(Key::Escape), i.time));
+        let mut double_esc = false;
+        if esc {
+            double_esc = self.cv.spec_last_esc.is_some_and(|t| now - t < DOUBLE_ESC_SECS);
+            self.cv.spec_last_esc = if double_esc { None } else { Some(now) };
+        }
         // Antes que vim: en modo NORMAL vim se queda con todas las teclas.
         let save_shortcut = ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
         let vim_text_changed = self.handle_spec_vim(ctx, id, &mut markdown, vim_mode);
@@ -2226,9 +2210,12 @@ impl TwoNote {
             (false, false, false, false);
         let mut focus = self.cv.spec_focus_pending;
         let save = save_shortcut;
+        if double_esc {
+            close = true;
+        }
         let (mode, mode_color) = spec_mode(vim_mode, self.cv.spec_vim_insert);
         let cursor = spec_cursor(ctx, spec_source_id(id));
-        // Sin modo vim, Esc no hace nada (no cierra ni quita el foco): el editor se cierra con Guardar.
+        // Sin modo vim, un Esc suelto no hace nada (no quita el foco); Esc Esc cierra.
         if !vim_mode && ctx.memory(|m| m.has_focus(spec_source_id(id))) {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
@@ -2239,20 +2226,6 @@ impl TwoNote {
         let clip = card.intersect(ctx.content_rect());
         let source_id = spec_source_id(id);
 
-        // Guardar, arriba a la derecha.
-        let save_w = egui::Area::new(egui::Id::unique(("spec_save", id)))
-            .order(egui::Order::Foreground)
-            .constrain(false)
-            .fixed_pos(pos2(card.right() - 18.0 * z, card.top() + 14.0 * z))
-            .pivot(egui::Align2::RIGHT_TOP)
-            .show(ctx, |ui| {
-                ui.set_clip_rect(clip);
-                let resp = save_button(ui, z);
-                close = resp.clicked();
-                resp.rect.width()
-            })
-            .inner;
-
         // Título.
         egui::Area::new(egui::Id::unique(("spec_title", id)))
             .order(egui::Order::Foreground)
@@ -2260,7 +2233,7 @@ impl TwoNote {
             .fixed_pos(card.min + vec2(22.0, 16.0) * z)
             .show(ctx, |ui| {
                 ui.set_clip_rect(clip);
-                let w = (card.width() - 44.0 * z - save_w - 10.0 * z).max(40.0);
+                let w = (card.width() - 44.0 * z).max(40.0);
                 title_changed = ui
                     .add(
                         egui::TextEdit::singleline(&mut title)
@@ -2328,7 +2301,11 @@ impl TwoNote {
                 let progress = spec_progress(&markdown, cursor);
                 let block = paint_statusline(ui.painter(), rect, mode, mode_color, &title, &position, progress, z);
                 let on_block = resp.hover_pos().is_some_and(|p| block.contains(p));
-                let tip = if vim_mode { "Desactivar modo vim" } else { "Activar modo vim" };
+                let tip = if vim_mode {
+                    "Desactivar modo vim · Esc Esc para salir"
+                } else {
+                    "Activar modo vim · Esc Esc para salir"
+                };
                 if on_block {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
@@ -2370,7 +2347,7 @@ impl TwoNote {
             }
         }
         if close || save {
-            // Guardar escribe la biblioteca en disco; el botón además cierra la edición.
+            // Los cambios ya se guardan solos (autoguardado); al salir o con Ctrl+S se escribe ya.
             self.dirty = true;
             self.save();
         }
