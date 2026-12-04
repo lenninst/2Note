@@ -3,13 +3,45 @@ name = "twonote"
 version = "0.1.0"
 edition = "2024"
 
+# Android carga la app como biblioteca (.so); en escritorio sigue siendo el binario de main.rs.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 chrono = "0.4.45"
-eframe = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 onenote_parser = { version = "2.1.0", features = ["onepkg"] }
 pulldown-cmark = "0.13.6"
-rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 typed-path = "0.12"
+
+# Diálogos de archivo nativos: no existen en Android.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = "0.38.0"
+rfd = "0.18.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Sin `accesskit` (solo va con game-activity) ni X11/Wayland.
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "links", "wgpu", "android-native-activity"] }
+winit = "0.30"
+# Llamadas a Java para ajustar la barra de estado (misma versión que android-activity).
+jni = "0.22"
+
+# `cargo apk build --release` → target/release/apk/TwoNote.apk
+[package.metadata.android]
+package = "com.lenninst.twonote"
+apk_name = "TwoNote"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "TwoNote"
+# Sin barra de título: si no, Android reserva su hueco arriba aunque no se dibuje.
+theme = "@android:style/Theme.DeviceDefault.Light.NoActionBar"
+
+[package.metadata.android.application.activity]
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden"

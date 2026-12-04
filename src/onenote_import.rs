@@ -80,6 +80,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))] // solo lo usa el diálogo de archivo de escritorio
 pub const EXTENSIONS: [&str; 3] = ["onetoc2", "one", "onepkg"];
 
 /// Importa un cuaderno (`.onetoc2` o `.onepkg`) o una sección suelta (`.one`).

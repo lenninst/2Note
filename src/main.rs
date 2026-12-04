@@ -29,6 +29,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([820.0, 500.0]),
         ..Default::default()
     };
+    run(options)
+}
+
+/// Abre la ventana de la app (escritorio) o la actividad (Android, desde `lib.rs`).
+fn run(options: eframe::NativeOptions) -> eframe::Result {
     eframe::run_native(
         "TwoNote",
         options,
@@ -86,7 +91,13 @@ struct OldNote {
 
 // ---------- Persistencia ----------
 
+/// Carpeta de datos fijada al arrancar (en Android, la carpeta privada de la app).
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 fn data_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR.get() {
+        return dir.clone();
+    }
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
@@ -406,10 +417,17 @@ impl TwoNote {
     }
 
     /// Pide un archivo de OneNote y lo importa en segundo plano.
+    #[cfg_attr(target_os = "android", allow(unreachable_code, unused_variables))]
     fn start_onenote_import(&mut self) {
         if self.import_job.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        let path: PathBuf = {
+            self.show_toast("Importar de OneNote aún no está disponible en Android");
+            return;
+        };
+        #[cfg(not(target_os = "android"))]
         let Some(path) = rfd::FileDialog::new()
             .set_title("Importar de OneNote")
             .add_filter("OneNote (cuaderno, sección o paquete)", &onenote_import::EXTENSIONS)
@@ -512,7 +530,14 @@ impl TwoNote {
         }
     }
 
+    #[cfg_attr(target_os = "android", allow(unreachable_code, unused_variables))]
     fn pick_images(&mut self) {
+        #[cfg(target_os = "android")]
+        let paths: Vec<PathBuf> = {
+            self.show_toast("Insertar imágenes desde archivo aún no está disponible en Android");
+            return;
+        };
+        #[cfg(not(target_os = "android"))]
         let Some(paths) = rfd::FileDialog::new()
             .set_title("Insertar imagen")
             .add_filter("Imágenes", &images::EXTENSIONS)
@@ -1202,6 +1227,8 @@ fn hairline(ui: &egui::Ui, rect: Rect) {
 impl eframe::App for TwoNote {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "android")]
+        system_bar_insets(ui);
 
         // Como en las apps de Apple: con ventana estrecha la barra lateral se pliega sola.
         let narrow = ui.available_width() < 1050.0;
@@ -1266,6 +1293,8 @@ impl eframe::App for TwoNote {
 
         self.confirm_modal(&ctx);
         self.paint_overlays(&ctx);
+        #[cfg(target_os = "android")]
+        sync_soft_keyboard(&ctx);
 
         // Guardado automático, como mucho cada 800 ms y nunca a mitad de un gesto.
         if self.dirty && self.cv.idle() {
@@ -1281,5 +1310,100 @@ impl eframe::App for TwoNote {
         if self.dirty {
             self.save();
         }
+    }
+}
+
+/// La app de Android, guardada por `android_main` (en `lib.rs`).
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
+    std::sync::OnceLock::new();
+
+/// Muestra u oculta el teclado en pantalla según haya un campo de texto con el foco.
+#[cfg(target_os = "android")]
+fn sync_soft_keyboard(ctx: &egui::Context) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    let Some(app) = ANDROID_APP.get() else { return };
+    let want = ctx.text_edit_focused();
+    if SHOWN.swap(want, Ordering::Relaxed) != want {
+        if want { app.show_soft_input(true) } else { app.hide_soft_input(true) }
+    }
+}
+
+/// Alto de la barra de estado en píxeles, leído de Android al arrancar (0 = aún no se sabe).
+#[cfg(target_os = "android")]
+static STATUS_BAR_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Barras del sistema como en Android 15: transparentes, con iconos oscuros sobre la app,
+/// y apunta el alto real de la barra de estado. Se llama una vez al arrancar.
+#[cfg(target_os = "android")]
+#[allow(dead_code)] // se llama desde `android_main` en lib.rs
+fn setup_system_bars(app: &winit::platform::android::activity::AndroidApp) {
+    let app2 = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        use jni::{jni_sig, jni_str, objects::JObject, JValue};
+        let jvm = unsafe { jni::JavaVM::from_raw(app2.vm_as_ptr() as _) };
+        let r = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let activity = unsafe { JObject::from_raw(env, app2.activity_as_ptr() as _) };
+            let window = env.call_method(&activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
+            env.call_method(&window, jni_str!("setStatusBarColor"), jni_sig!("(I)V"), &[JValue::Int(0)])?;
+            env.call_method(&window, jni_str!("setNavigationBarColor"), jni_sig!("(I)V"), &[JValue::Int(0)])?;
+            let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
+            // SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR: iconos oscuros.
+            env.call_method(&decor, jni_str!("setSystemUiVisibility"), jni_sig!("(I)V"), &[JValue::Int(0x2000 | 0x10)])?;
+
+            let res = env.call_method(&activity, jni_str!("getResources"), jni_sig!("()Landroid/content/res/Resources;"), &[])?.l()?;
+            let name = env.new_string("status_bar_height")?;
+            let kind = env.new_string("dimen")?;
+            let pkg = env.new_string("android")?;
+            let id = env
+                .call_method(
+                    &res,
+                    jni_str!("getIdentifier"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
+                    &[JValue::Object(&name), JValue::Object(&kind), JValue::Object(&pkg)],
+                )?
+                .i()?;
+            if id != 0 {
+                let px = env.call_method(&res, jni_str!("getDimensionPixelSize"), jni_sig!("(I)I"), &[JValue::Int(id)])?.i()?;
+                STATUS_BAR_PX.store(px, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("twonote: no se pudieron ajustar las barras del sistema: {e}");
+        }
+    }));
+}
+
+/// Deja libre el hueco de la barra de estado (arriba) y de la de navegación (abajo),
+/// pintado del mismo blanco que la app para que la barra transparente se funda con ella.
+#[cfg(target_os = "android")]
+fn system_bar_insets(ui: &mut egui::Ui) {
+    let Some(app) = ANDROID_APP.get() else { return };
+    let ppp = ui.ctx().pixels_per_point();
+    let screen_h = ui.max_rect().height();
+    let r = app.content_rect();
+    let status_px = STATUS_BAR_PX.load(std::sync::atomic::Ordering::Relaxed);
+    // Nunca más que la barra de estado real, aunque Android informe un hueco mayor.
+    let top_px = match (r.top > 0, status_px > 0) {
+        (true, true) => r.top.min(status_px),
+        (true, false) => r.top,
+        (false, true) => status_px,
+        (false, false) => 0,
+    };
+    let top = if top_px > 0 { top_px as f32 / ppp } else { 24.0 };
+    let bottom = if r.bottom > 0 { (screen_h - r.bottom as f32 / ppp).max(0.0) } else { 0.0 };
+    let bar = |panel: egui::Panel, size: f32, ui: &mut egui::Ui| {
+        panel
+            .exact_size(size)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(Color32::WHITE))
+            .show(ui, |_| {});
+    };
+    bar(egui::Panel::top("android_status_bar"), top, ui);
+    if bottom >= 1.0 {
+        bar(egui::Panel::bottom("android_nav_bar"), bottom, ui);
     }
 }
