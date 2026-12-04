@@ -373,6 +373,39 @@ fn stroke_path(out: &mut Vec<EShape>, pts: Vec<Pos2>, stroke: Stroke, dash: Dash
     }
 }
 
+/// Radio de las esquinas de los conectores en ángulo recto.
+const CORNER_RADIUS: f32 = 12.0;
+
+/// Redondea las esquinas de una polilínea con curvas suaves (bezier cuadrática en cada vértice).
+/// El radio se reduce en tramos cortos para que las curvas no se monten.
+pub fn rounded_path(pts: &[Pos2], radius: f32) -> Vec<Pos2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut out = vec![pts[0]];
+    for i in 1..pts.len() - 1 {
+        let (prev, p, next) = (pts[i - 1], pts[i], pts[i + 1]);
+        let (u, v) = (prev - p, next - p);
+        let r = radius.min(u.length() / 2.0).min(v.length() / 2.0);
+        if r < 0.5 {
+            out.push(p);
+            continue;
+        }
+        let (s, e) = (p + u.normalized() * r, p + v.normalized() * r);
+        const STEPS: usize = 8;
+        for k in 0..=STEPS {
+            let t = k as f32 / STEPS as f32;
+            let mt = 1.0 - t;
+            out.push(pos2(
+                mt * mt * s.x + 2.0 * mt * t * p.x + t * t * e.x,
+                mt * mt * s.y + 2.0 * mt * t * p.y + t * t * e.y,
+            ));
+        }
+    }
+    out.push(pts[pts.len() - 1]);
+    out
+}
+
 /// Pinta una figura; `ts` lleva de coordenadas de página a pantalla (desplazamiento y zoom).
 pub fn paint_shape(painter: &Painter, s: &Shape, ts: TSTransform) {
     let mut shapes = shape_outline(s);
@@ -429,7 +462,8 @@ fn shape_outline(s: &Shape) -> Vec<EShape> {
     // Contorno.
     let mut paths: Vec<Vec<Pos2>> = Vec::new();
     if s.kind.is_linear() && s.route.len() >= 2 {
-        paths.push(s.route.iter().map(|p| pos2(p[0], p[1])).collect());
+        let pts: Vec<Pos2> = s.route.iter().map(|p| pos2(p[0], p[1])).collect();
+        paths.push(rounded_path(&pts, CORNER_RADIUS));
     } else if roughness == 0.0 {
         match &poly {
             Some(poly) => {
@@ -540,6 +574,14 @@ pub fn contains(s: &Shape, p: Pos2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_path_keeps_ends_and_softens_corner() {
+        let pts = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(100.0, 100.0)];
+        let out = rounded_path(&pts, 12.0);
+        assert_eq!((out[0], *out.last().unwrap()), (pts[0], pts[2]));
+        assert!(!out.contains(&pts[1]), "la esquina no debe quedar en ángulo recto");
+    }
 
     #[test]
     fn hachure_stays_inside_square() {

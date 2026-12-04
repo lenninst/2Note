@@ -743,7 +743,7 @@ impl TwoNote {
         };
 
         egui::Frame::new()
-            .inner_margin(Margin { left: 16, right: 10, top: 12, bottom: 10 })
+            .inner_margin(Margin { left: 16, right: 10, top: 8, bottom: 10 })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {

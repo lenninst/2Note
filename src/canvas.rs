@@ -898,23 +898,72 @@ fn bindable(e: &Element) -> bool {
     }
 }
 
-/// Punto del contorno de `e` en la dirección de `toward` (desde su centro), separado `gap`.
-fn boundary_point(e: &Element, h: Vec2, toward: Pos2, gap: f32) -> Pos2 {
-    let r = e.bbox(h);
-    let c = r.center();
-    let d = toward - c;
-    if d.length() < 1e-3 {
-        return c;
-    }
-    let (rx, ry) = ((r.width() / 2.0).max(1e-3), (r.height() / 2.0).max(1e-3));
-    let t = match &e.body {
-        Body::Shape(s) if s.kind == ShapeKind::Ellipse => {
-            1.0 / ((d.x / rx).powi(2) + (d.y / ry).powi(2)).sqrt()
-        }
-        Body::Shape(s) if s.kind == ShapeKind::Diamond => 1.0 / (d.x.abs() / rx + d.y.abs() / ry),
-        _ => 1.0 / (d.x.abs() / rx).max(d.y.abs() / ry),
+/// Tramo recto con el que un conector sale o entra perpendicular a un lado (además de `CONNECT_GAP`).
+const CONNECT_STUB: f32 = 18.0;
+/// Margen que la ruta deja alrededor de los elementos que esquiva.
+const CONNECT_CLEARANCE: f32 = 12.0;
+
+/// Lados (normales hacia fuera) por los que se unen dos cajas, como en FigJam: en horizontal si
+/// están más separadas a lo ancho que a lo alto, y en vertical si no. Una caja de tamaño cero
+/// representa un extremo suelto.
+fn pick_sides(ra: Rect, rb: Rect) -> (Vec2, Vec2) {
+    let gap_x = (rb.left() - ra.right()).max(ra.left() - rb.right());
+    let gap_y = (rb.top() - ra.bottom()).max(ra.top() - rb.bottom());
+    let d = rb.center() - ra.center();
+    let n = if gap_x >= gap_y {
+        vec2(if d.x >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+    } else {
+        vec2(0.0, if d.y >= 0.0 { 1.0 } else { -1.0 })
     };
-    c + d * t + d.normalized() * gap
+    (n, -n)
+}
+
+/// Punto medio del lado de `r` con normal `n`, separado `gap` hacia fuera.
+fn port(r: Rect, n: Vec2, gap: f32) -> Pos2 {
+    r.center() + vec2(n.x * (r.width() / 2.0 + gap), n.y * (r.height() / 2.0 + gap))
+}
+
+/// Quita puntos repetidos y los intermedios de tramos rectos.
+fn compact_path(pts: Vec<Pos2>) -> Vec<Pos2> {
+    let mut out: Vec<Pos2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if out.last().is_some_and(|q| q.distance(p) < 0.5) {
+            continue;
+        }
+        if out.len() >= 2 {
+            let n = out.len();
+            let (u, v) = (out[n - 1] - out[n - 2], p - out[n - 1]);
+            if (u.x * v.y - u.y * v.x).abs() < 0.01 && u.dot(v) > 0.0 {
+                out.pop();
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Ruta en ángulo recto de un conector. Los extremos pegados (`na`/`nb` = normal del lado) salen
+/// con un tramo perpendicular, así la punta de flecha siempre apunta hacia la figura.
+fn connector_route(a: Pos2, na: Option<Vec2>, b: Pos2, nb: Option<Vec2>, obstacles: &[Rect]) -> Vec<Pos2> {
+    // Lados enfrentados y muy juntos: una «Z» simple entre los dos lados.
+    if let (Some(na), Some(nb)) = (na, nb) {
+        let along = (b - a).dot(na);
+        if na == -nb && along < 2.0 * CONNECT_STUB + 2.0 * CONNECT_CLEARANCE {
+            return compact_path(if na.x != 0.0 {
+                let mx = (a.x + b.x) / 2.0;
+                vec![a, pos2(mx, a.y), pos2(mx, b.y), b]
+            } else {
+                let my = (a.y + b.y) / 2.0;
+                vec![a, pos2(a.x, my), pos2(b.x, my), b]
+            });
+        }
+    }
+    let sa = na.map_or(a, |n| a + n * CONNECT_STUB);
+    let sb = nb.map_or(b, |n| b + n * CONNECT_STUB);
+    let mut path = vec![a];
+    path.extend(rough::route_orthogonal(sa, sb, obstacles, CONNECT_CLEARANCE));
+    path.push(b);
+    compact_path(path)
 }
 
 /// Puntos de conexión (arriba, derecha, abajo, izquierda) alrededor de una caja.
@@ -1423,7 +1472,6 @@ impl TwoNote {
     fn update_connectors(&mut self) {
         let page = self.page();
         let find = |id: u64| page.elements.iter().find(|e| e.id == id && bindable(e));
-        let center = |e: &Element| e.bbox(self.cv.th(e.id)).center();
         let mut updates = Vec::new();
         for (i, e) in page.elements.iter().enumerate() {
             let Body::Shape(s) = &e.body else { continue };
@@ -1445,32 +1493,28 @@ impl TwoNote {
             }
             let (ea, eb) = (s.bind_a.and_then(find), s.bind_b.and_then(find));
             let (fa, fb) = (pos2(s.a[0], s.a[1]), pos2(s.b[0], s.b[1]));
-            let a = ea.map_or(fa, |x| {
-                boundary_point(x, self.cv.th(x.id), eb.map_or(fb, center), CONNECT_GAP)
-            });
-            let b = eb.map_or(fb, |x| {
-                boundary_point(x, self.cv.th(x.id), ea.map_or(a, center), CONNECT_GAP)
-            });
+            let (ra, rb) = (
+                ea.map(|x| x.bbox(self.cv.th(x.id))),
+                eb.map(|x| x.bbox(self.cv.th(x.id))),
+            );
+            let (na, nb) = pick_sides(
+                ra.unwrap_or(Rect::from_center_size(fa, Vec2::ZERO)),
+                rb.unwrap_or(Rect::from_center_size(fb, Vec2::ZERO)),
+            );
+            let a = ra.map_or(fa, |r| port(r, na, CONNECT_GAP));
+            let b = rb.map_or(fb, |r| port(r, nb, CONNECT_GAP));
             let (ba, bb) = (ea.map(|x| x.id), eb.map(|x| x.id));
+            // Se esquivan todos los elementos, también los dos que une (la ruta no los cruza).
             let obstacles: Vec<Rect> = page
                 .elements
                 .iter()
-                .filter(|other| {
-                    other.id != e.id
-                        && Some(other.id) != ba
-                        && Some(other.id) != bb
-                        && bindable(other)
-                })
+                .filter(|other| other.id != e.id && bindable(other))
                 .map(|other| other.bbox(self.cv.th(other.id)))
                 .collect();
-            let route: Vec<[f32; 2]> = if ba.is_some() || bb.is_some() {
-                rough::route_orthogonal(a, b, &obstacles, CONNECT_GAP + 12.0)
-                    .into_iter()
-                    .map(|p| [p.x, p.y])
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let route: Vec<[f32; 2]> = connector_route(a, ra.map(|_| na), b, rb.map(|_| nb), &obstacles)
+                .into_iter()
+                .map(|p| [p.x, p.y])
+                .collect();
             if a.distance(fa) > 0.01
                 || b.distance(fb) > 0.01
                 || ba != s.bind_a
@@ -2389,6 +2433,8 @@ impl TwoNote {
                     };
                     s.b = [b.x, b.y];
                 }
+                // Snap en vivo: el extremo se pega en cuanto pasa sobre un elemento.
+                self.snap_end(id, false, l);
                 self.cv.drag = Drag::Create { id, start };
             }
             Drag::Ink => {
@@ -2455,6 +2501,9 @@ impl TwoNote {
                 }
                 if let Some(slot) = self.page_mut().get_mut(orig.id) {
                     *slot = e;
+                }
+                if matches!(handle, Handle::Start | Handle::End) {
+                    self.snap_end(orig.id, handle == Handle::Start, l);
                 }
                 self.dirty = true;
                 self.cv.drag = Drag::Resize {
@@ -2599,6 +2648,26 @@ impl TwoNote {
             }) = self.page_mut().get_mut(id)
             {
                 *old = members;
+            }
+        }
+    }
+
+    /// Mientras se arrastra el extremo de un conector: se pega al elemento bajo el puntero `l`, o se
+    /// suelta si ya no hay ninguno (sin pegar los dos extremos al mismo elemento).
+    fn snap_end(&mut self, id: u64, start: bool, l: Pos2) {
+        let Some(Element { body: Body::Shape(s), .. }) = self.page().elements.iter().find(|e| e.id == id) else {
+            return;
+        };
+        if !s.kind.is_linear() {
+            return;
+        }
+        let other = if start { s.bind_b } else { s.bind_a };
+        let target = self.bind_target(l, id).filter(|t| Some(*t) != other);
+        if let Some(Element { body: Body::Shape(s), .. }) = self.page_mut().get_mut(id) {
+            let (bind, end) = if start { (&mut s.bind_a, &mut s.a) } else { (&mut s.bind_b, &mut s.b) };
+            *bind = target;
+            if target.is_none() {
+                *end = [l.x, l.y];
             }
         }
     }
@@ -4191,6 +4260,28 @@ mod tests {
         let r = resize_box(start, Handle::Se, pos2(200.0, 60.0), true);
         assert!((r.width() / r.height() - 2.0).abs() < 1e-3);
         assert_eq!(r.min, pos2(0.0, 0.0));
+    }
+
+    #[test]
+    fn connector_enters_perpendicular_to_side() {
+        // B a la derecha y algo más abajo que A: lados derecho de A e izquierdo de B.
+        let ra = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 60.0));
+        let rb = Rect::from_min_size(pos2(300.0, 120.0), vec2(100.0, 60.0));
+        let (na, nb) = pick_sides(ra, rb);
+        assert_eq!((na, nb), (vec2(1.0, 0.0), vec2(-1.0, 0.0)));
+        let (a, b) = (port(ra, na, CONNECT_GAP), port(rb, nb, CONNECT_GAP));
+        let route = connector_route(a, Some(na), b, Some(nb), &[ra, rb]);
+        assert_eq!((route[0], *route.last().unwrap()), (a, b));
+        // El último tramo llega en horizontal hacia la derecha: la punta apunta a B.
+        let last = route[route.len() - 1] - route[route.len() - 2];
+        assert!(last.y.abs() < 1e-3 && last.x > 0.0);
+        // Ningún tramo cruza el interior de las figuras.
+        for w in route.windows(2) {
+            for r in [ra, rb] {
+                let mid = w[0] + (w[1] - w[0]) / 2.0;
+                assert!(!r.shrink(1.0).contains(mid), "{route:?}");
+            }
+        }
     }
 
     #[test]

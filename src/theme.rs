@@ -479,6 +479,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String) -> Response {
                         .hint_text("Buscar")
                         .frame(egui::Frame::NONE)
                         .font(font(13.0, W::Regular))
+                        .align(Align2::LEFT_CENTER)
                         .desired_width(f32::INFINITY),
                 )
             })
