@@ -152,6 +152,7 @@ const STROKE_COLORS: [[u8; 4]; 5] = [
 const BG_COLORS: [[u8; 4]; 4] = [rgb(0xf38ba8), rgb(0xa6e3a1), rgb(0x89b4fa), rgb(0xf9e2af)];
 const PEN_WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
 const HIGHLIGHT_WIDTHS: [f32; 3] = [12.0, 20.0, 32.0];
+const ERASER_SIZES: [f32; 3] = [6.0, 12.0, 24.0];
 const WIDTHS: [f32; 3] = [1.5, 3.0, 5.5];
 const HIGHLIGHT_ALPHA: u8 = 100;
 
@@ -253,6 +254,8 @@ pub struct CanvasState {
     /// Color y grosor del lápiz y del resaltador (cada uno recuerda los suyos, como en FigJam).
     pub pen: InkPrefs,
     pub highlighter: InkPrefs,
+    /// Radio del borrador (en unidades de página).
+    pub eraser: f32,
     /// Rectángulo de la paleta de herramientas en el último fotograma (para colocar la barra de tinta).
     palette_rect: Rect,
     /// Tamaño de letra y peso para el próximo texto artístico.
@@ -293,6 +296,7 @@ impl Default for CanvasState {
                 color: CAT_INK[0].1,
                 width: PEN_WIDTHS[1],
             },
+            eraser: ERASER_SIZES[1],
             highlighter: InkPrefs {
                 color: CAT_HIGHLIGHT[0].1,
                 width: HIGHLIGHT_WIDTHS[1],
@@ -1519,7 +1523,7 @@ impl TwoNote {
     }
 
     fn erase_at(&mut self, p: Pos2) {
-        let r = 8.0_f32.max(self.cv.style.width * 2.0);
+        let r = self.cv.eraser;
         let before = self.page().elements.len();
         self.page_mut().elements.retain(|e| match &e.body {
             Body::Ink { points, width, .. } => !ink_hit(points, *width, p, r),
@@ -3076,7 +3080,7 @@ impl TwoNote {
             Tool::Pen | Tool::Highlighter => Some(CursorIcon::Crosshair),
             Tool::Eraser => {
                 if let Some(p) = hover {
-                    let r = 8.0_f32.max(self.cv.style.width * 2.0);
+                    let r = self.cv.eraser;
                     painter.circle_stroke(ts * p, r * z, egui::Stroke::new(1.0, SECONDARY));
                 }
                 Some(CursorIcon::None)
@@ -3656,6 +3660,16 @@ impl TwoNote {
                             }
                         }
                         if tool == Tool::Eraser {
+                            divider(ui);
+                            for (sz, tip) in ERASER_SIZES.iter().zip(["Pequeño", "Mediano", "Grande"]) {
+                                let sel = (self.cv.eraser - sz).abs() < 0.01;
+                                let r = option_button(ui, sel, tip, |p, r, col| {
+                                    p.circle_stroke(r.center(), sz / 2.0 + 1.5, egui::Stroke::new(1.4, col));
+                                });
+                                if r.clicked() {
+                                    self.cv.eraser = *sz;
+                                }
+                            }
                             return;
                         }
                         divider(ui);
