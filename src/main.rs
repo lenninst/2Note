@@ -237,6 +237,7 @@ pub struct TwoNote {
     /// Página mostrada en el fotograma anterior.
     page_key: (usize, usize, usize),
     show_sidebar: bool,
+    show_notes_panel: bool,
     /// Si la ventana era estrecha en el fotograma anterior (para plegar la barra lateral una vez).
     was_narrow: bool,
     search: String,
@@ -333,6 +334,7 @@ impl TwoNote {
             pending_fmt: None,
             page_key: (0, 0, 0),
             show_sidebar: true,
+            show_notes_panel: true,
             was_narrow: false,
             search: String::new(),
             img_dir,
@@ -852,8 +854,13 @@ impl TwoNote {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if icon_button(ui, Icon::Sidebar, false, "Mostrar u ocultar cuadernos").clicked() {
+            let sidebar_tip = if self.show_sidebar { "Ocultar cuadernos" } else { "Mostrar cuadernos" };
+            if icon_button(ui, Icon::Sidebar, self.show_sidebar, sidebar_tip).clicked() {
                 self.show_sidebar = !self.show_sidebar;
+            }
+            let notes_tip = if self.show_notes_panel { "Ocultar notas" } else { "Mostrar notas" };
+            if icon_button(ui, Icon::Notes, self.show_notes_panel, notes_tip).clicked() {
+                self.show_notes_panel = !self.show_notes_panel;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_delete = self.books[self.nb].sections[self.sec].pages.len() > 1;
@@ -1208,25 +1215,28 @@ impl eframe::App for TwoNote {
         let editor_min = 340.0;
 
         if self.show_sidebar {
+            let notes_min = if self.show_notes_panel { 210.0 } else { 0.0 };
             let r = egui::Panel::left("sidebar")
                 .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 8 }))
                 .resizable(true)
                 .show_separator_line(false)
                 .default_size(230.0)
                 .min_size(170.0)
-                .max_size((ui.available_width() - editor_min - 210.0).max(170.0))
+                .max_size((ui.available_width() - editor_min - notes_min).max(170.0))
                 .show(ui, |ui| self.sidebar(ui));
             hairline(ui, r.response.rect);
         }
-        let r = egui::Panel::left("pages")
-            .frame(egui::Frame::new().fill(Color32::WHITE))
-            .resizable(true)
-            .show_separator_line(false)
-            .default_size(290.0)
-            .min_size(210.0)
-            .max_size((ui.available_width() - editor_min).max(210.0))
-            .show(ui, |ui| self.page_list(ui));
-        hairline(ui, r.response.rect);
+        if self.show_notes_panel {
+            let r = egui::Panel::left("pages")
+                .frame(egui::Frame::new().fill(Color32::WHITE))
+                .resizable(true)
+                .show_separator_line(false)
+                .default_size(290.0)
+                .min_size(210.0)
+                .max_size((ui.available_width() - editor_min).max(210.0))
+                .show(ui, |ui| self.page_list(ui));
+            hairline(ui, r.response.rect);
+        }
 
         let key = (self.nb, self.sec, self.pg);
         if key != self.page_key {

@@ -157,6 +157,7 @@ pub fn apply(ctx: &egui::Context) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Sidebar,
+    Notes,
     Compose,
     Trash,
     Checklist,
@@ -199,6 +200,14 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let r = Rect::from_center_size(c, vec2(18.0, 14.0));
             p.rect_stroke(r, 3.5, st, StrokeKind::Middle);
             line(&[(-3.0, -7.0), (-3.0, 7.0)], 1.6, color);
+        }
+        Icon::Notes => {
+            let r = Rect::from_center_size(c, vec2(18.0, 14.0));
+            p.rect_stroke(r, 3.0, st, StrokeKind::Middle);
+            for y in [-3.5, 0.0, 3.5] {
+                p.circle_filled(c + vec2(-5.0, y), 0.9, color);
+                line(&[(-2.5, y), (5.0, y)], 1.2, color);
+            }
         }
         Icon::Compose => {
             let r = Rect::from_center_size(c + vec2(-1.5, 1.5), vec2(14.0, 14.0));
