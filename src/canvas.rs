@@ -813,7 +813,9 @@ const STICKY_COLORS: [(&str, [u8; 4]); 8] = [
 ];
 const STICKY_PAD: f32 = 16.0;
 /// Tamaños de letra que se prueban (de mayor a menor) hasta que el texto cabe en la nota.
-const STICKY_FONT_SIZES: [f32; 9] = [28.0, 24.0, 21.0, 18.0, 16.0, 14.0, 12.0, 11.0, 10.0];
+const STICKY_FONT_SIZES: [f32; 9] = [22.0, 19.0, 17.0, 15.0, 14.0, 13.0, 12.0, 11.0, 10.0];
+/// Tamaño de la esquina doblada, como fracción del lado de la nota.
+const STICKY_FOLD: f32 = 0.13;
 
 /// Tamaño de letra (a 100 %) con el que `text` cabe en una nota de lado `side`, como en FigJam.
 fn sticky_font_size(fonts: &mut egui::epaint::text::FontsView<'_>, text: &str, side: f32) -> f32 {
@@ -831,9 +833,12 @@ fn sticky_job(text: &str, size: f32, inner: f32, z: f32) -> egui::text::LayoutJo
     egui::text::LayoutJob::simple(text.to_owned(), font(size * z, W::Medium), LABEL, inner * z)
 }
 
-/// Pinta el papel de la nota (sombra suave y color) en el rectángulo de pantalla `r`.
+/// Pinta el papel de la nota en el rectángulo de pantalla `r`: sombra suave, color y la esquina
+/// inferior derecha doblada hacia arriba, como una nota de papel real.
 fn paint_sticky_paper(p: &egui::Painter, r: Rect, color: [u8; 4], z: f32, ghost: bool) {
-    let radius = (4.0 * z).max(1.0);
+    let fold = r.width() * STICKY_FOLD;
+    let fill = to_color(color);
+    let fill = if ghost { fill.gamma_multiply(0.55) } else { fill };
     if !ghost {
         let shadow = egui::epaint::Shadow {
             offset: [0, (4.0 * z).round().clamp(0.0, 127.0) as i8],
@@ -841,10 +846,36 @@ fn paint_sticky_paper(p: &egui::Painter, r: Rect, color: [u8; 4], z: f32, ghost:
             spread: 0,
             color: Color32::from_black_alpha(32),
         };
-        p.add(shadow.as_shape(r, radius));
+        // La sombra no llega a la esquina doblada (el papel se levanta ahí).
+        let shadow_rect = Rect::from_min_max(r.min, r.max - vec2(fold * 0.35, fold * 0.35));
+        p.add(shadow.as_shape(shadow_rect, 2.0 * z));
     }
-    let fill = to_color(color);
-    p.rect_filled(r, radius, if ghost { fill.gamma_multiply(0.55) } else { fill });
+    // Papel con la esquina cortada en diagonal.
+    let a = pos2(r.right(), r.bottom() - fold);
+    let b = pos2(r.right() - fold, r.bottom());
+    p.add(egui::Shape::convex_polygon(
+        vec![r.left_top(), r.right_top(), a, b, r.left_bottom()],
+        fill,
+        egui::Stroke::NONE,
+    ));
+    // Solapa doblada: triángulo un poco más oscuro, con sombra fina bajo el pliegue.
+    let inner = pos2(r.right() - fold, r.bottom() - fold);
+    if !ghost {
+        p.add(egui::Shape::convex_polygon(
+            vec![a + vec2(-fold * 0.08, fold * 0.08), inner + vec2(fold * 0.1, fold * 0.18), b + vec2(-fold * 0.08, fold * 0.08)],
+            Color32::from_black_alpha(26),
+            egui::Stroke::NONE,
+        ));
+    }
+    let flap = Color32::from_rgba_unmultiplied(
+        (color[0] as f32 * 0.86) as u8,
+        (color[1] as f32 * 0.86) as u8,
+        (color[2] as f32 * 0.86) as u8,
+        if ghost { 140 } else { 255 },
+    );
+    p.add(egui::Shape::convex_polygon(vec![a, inner, b], flap, egui::Stroke::NONE));
+    // Brillo en el borde del pliegue.
+    p.line_segment([a, b], egui::Stroke::new((0.8 * z).max(0.5), Color32::from_white_alpha(70)));
 }
 
 /// Dos Esc separados por menos de esto salen del spec.
