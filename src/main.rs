@@ -385,7 +385,7 @@ impl TwoNote {
         let y = if page.elements.is_empty() { 8.0 } else { bottom + 18.0 };
         page.elements.push(Element {
             id,
-            body: Body::Text { pos: [0.0, y], width: BLOCK_WIDTH, text: text.into() },
+            body: Body::Text { pos: [0.0, y], width: BLOCK_WIDTH, text: text.into(), color: None },
         });
         let mut state = egui::text_edit::TextEditState::default();
         state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::one(
@@ -1036,6 +1036,7 @@ impl TwoNote {
                 let ctx = ui.ctx().clone();
                 self.tool_palette(&ctx, view);
                 self.properties_panel(&ctx, view);
+                self.text_dock(&ctx, view);
                 self.zoom_controls(&ctx, view);
             });
     }

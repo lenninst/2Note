@@ -270,6 +270,10 @@ pub struct CanvasState {
     views: HashMap<u64, TextView>,
     /// Casillas visibles: (rect en página, id del texto, índice crudo, marcada).
     boxes: Vec<(Rect, u64, usize, bool)>,
+    /// Paleta de colores del dock de texto desplegada.
+    text_colors_open: bool,
+    /// Enlaces visibles: (rect en página, dirección). Ctrl+clic los abre.
+    links: Vec<(Rect, String)>,
     /// Esquina del lienzo en pantalla.
     pub origin: Pos2,
     /// Zoom del lienzo (1 = 100 %).
@@ -312,6 +316,8 @@ impl Default for CanvasState {
             spec_vim_insert: false,
             views: HashMap::new(),
             boxes: Vec::new(),
+            links: Vec::new(),
+            text_colors_open: false,
             origin: Pos2::ZERO,
             zoom: 1.0,
             scroll: Vec2::ZERO,
@@ -884,6 +890,11 @@ fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
 
 // ---------- Etiquetas de figuras ----------
 
+/// Mapa conceptual: separación entre un nodo y sus hijos, y ancho de los nodos nuevos.
+const MIND_GAP_X: f32 = 90.0;
+const MIND_GAP_Y: f32 = 24.0;
+const MIND_NODE_WIDTH: f32 = 220.0;
+
 /// Margen interior de la etiqueta respecto a la caja de la figura.
 const LABEL_PAD: f32 = 10.0;
 
@@ -1122,10 +1133,12 @@ fn paint_text(
     width: f32,
     top_left: Pos2,
     z: f32,
-) -> (Arc<egui::Galley>, Vec<usize>, Vec<(Rect, usize, bool)>) {
+    color: Option<[u8; 4]>,
+) -> PaintedText {
     let composed = richtext::compose(text, true);
     let mut job = composed.job;
     scale_job(&mut job, z);
+    recolor(&mut job, color);
     job.wrap.max_width = (width - 2.0 * TEXT_PAD.x) * z;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let text_pos = top_left + TEXT_PAD * z;
@@ -1157,7 +1170,46 @@ fn paint_text(
             done,
         ));
     }
-    (galley, composed.map, boxes)
+    // Enlaces: un rectángulo por carácter (sirve aunque el enlace ocupe varias líneas).
+    let mut links = Vec::new();
+    for (range, url) in composed.links {
+        for k in range {
+            let a = galley.pos_from_cursor(egui::text::CCursor::new(k));
+            let b = galley.pos_from_cursor(egui::text::CCursor::new(k + 1));
+            if (a.top() - b.top()).abs() < 0.5 && b.left() > a.left() {
+                let r = Rect::from_min_max(a.min, pos2(b.left(), a.bottom()));
+                links.push((r.translate(text_pos.to_vec2()), url.clone()));
+            }
+        }
+    }
+    PaintedText { galley, map: composed.map, boxes, links }
+}
+
+struct PaintedText {
+    galley: Arc<egui::Galley>,
+    map: Vec<usize>,
+    boxes: Vec<(Rect, usize, bool)>,
+    /// Rectángulos (en pantalla) de los enlaces y su dirección.
+    links: Vec<(Rect, String)>,
+}
+
+/// Cambia el color de la tinta normal de un texto compuesto (los enlaces, marcas atenuadas y
+/// tareas hechas conservan el suyo).
+fn recolor(job: &mut egui::text::LayoutJob, color: Option<[u8; 4]>) {
+    let Some(c) = color else { return };
+    let c = to_color(c);
+    for sec in &mut job.sections {
+        let f = &mut sec.format;
+        if f.color == richtext::INK {
+            f.color = c;
+            if f.underline.color == richtext::INK {
+                f.underline.color = c;
+            }
+            if f.strikethrough.color == richtext::INK {
+                f.strikethrough.color = c;
+            }
+        }
+    }
 }
 
 fn paint_ink(
@@ -1374,6 +1426,7 @@ impl TwoNote {
                 ],
                 width: BLOCK_WIDTH,
                 text: String::new(),
+                color: None,
             },
         });
         self.cv.undo.pop(); // `begin_edit` vuelve a guardar; el punto de deshacer es antes de crear.
@@ -1827,6 +1880,7 @@ impl TwoNote {
         // Elementos en orden de capas.
         let editing = self.editing_id(&ctx);
         self.cv.boxes.clear();
+        self.cv.links.clear();
         {
             let TwoNote {
                 books,
@@ -1844,12 +1898,16 @@ impl TwoNote {
                     continue;
                 }
                 match &e.body {
-                    Body::Text { pos, width, text } => {
+                    Body::Text { pos, width, text, color } => {
                         if Some(e.id) == editing {
                             continue;
                         }
                         let tl = ts * pos2(pos[0], pos[1]);
-                        let (galley, map, boxes) = paint_text(ui, &painter, text, *width, tl, z);
+                        let PaintedText { galley, map, boxes, links } =
+                            paint_text(ui, &painter, text, *width, tl, z, *color);
+                        for (r, url) in links {
+                            cv.links.push((ts.inverse() * r, url));
+                        }
                         cv.text_h
                             .insert(e.id, vec2(*width, galley.size().y / z + 2.0 * TEXT_PAD.y));
                         for (r, raw, done) in boxes {
@@ -2330,6 +2388,13 @@ impl TwoNote {
     }
 
     fn on_press(&mut self, ctx: &egui::Context, l: Pos2, shift: bool) {
+        // Ctrl+clic sobre un enlace: abrirlo en el navegador.
+        if ctx.input(|i| i.modifiers.command) {
+            if let Some((_, url)) = self.cv.links.iter().find(|(r, _)| r.contains(l)) {
+                ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                return;
+            }
+        }
         // Casillas de tareas: se marcan con un clic en selección o texto.
         if matches!(self.cv.tool, Tool::Select | Tool::Text) {
             if let Some(&(_, id, raw, done)) = self.cv.boxes.iter().find(|(r, ..)| r.contains(l)) {
@@ -2887,18 +2952,20 @@ impl TwoNote {
         let focus_now = self.focus_block == Some(id);
         let (ts, z) = (self.cv.ts(), self.cv.zoom);
         let Some(Element {
-            body: Body::Text { pos, width, text },
+            body: Body::Text { pos, width, text, color },
             ..
         }) = self.page_mut().get_mut(id)
         else {
             return;
         };
+        let color = *color;
         let top_left = ts * pos2(pos[0], pos[1]);
         let max_rect = Rect::from_min_size(top_left, vec2(*width * z, size.y));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let mut job = richtext::compose(buf.as_str(), false).job;
             scale_job(&mut job, z);
+            recolor(&mut job, color);
             job.wrap.max_width = wrap;
             ui.fonts_mut(|f| f.layout_job(job))
         };
@@ -2929,7 +2996,10 @@ impl TwoNote {
             self.focus_block = None;
         }
         if resp.lost_focus() && empty {
-            self.page_mut().elements.retain(|e| e.id != id);
+            // Un texto vacío se descarta, con los conectores que lo unían (p. ej. un nodo nuevo).
+            self.page_mut().elements.retain(|e| {
+                e.id != id && !matches!(&e.body, Body::Shape(s) if s.bind_a == Some(id) || s.bind_b == Some(id))
+            });
             self.active_block = None;
             self.cv.selection.retain(|s| *s != id);
             self.dirty = true;
@@ -3287,7 +3357,9 @@ impl TwoNote {
                     Some(h.cursor())
                 } else if on_dot {
                     Some(CursorIcon::Crosshair)
-                } else if self.cv.boxes.iter().any(|(r, ..)| r.contains(p)) {
+                } else if self.cv.boxes.iter().any(|(r, ..)| r.contains(p))
+                    || (ctx.input(|i| i.modifiers.command) && self.cv.links.iter().any(|(r, _)| r.contains(p)))
+                {
                     Some(CursorIcon::PointingHand)
                 } else if self.hit(p).is_some() {
                     Some(CursorIcon::Move)
@@ -3481,6 +3553,7 @@ impl TwoNote {
                                 pos: [at.x.max(0.0), at.y.max(0.0)],
                                 width: BLOCK_WIDTH,
                                 text,
+                                color: None,
                             },
                         });
                         self.set_tool(Tool::Select);
@@ -3918,6 +3991,284 @@ impl TwoNote {
     }
 
     /// Panel de propiedades (derecha), visible al dibujar o con figuras/tinta seleccionadas.
+    /// Cuadro de texto al que se aplica el dock de texto: el que se edita (o se acaba de editar)
+    /// o el único seleccionado. El segundo valor indica si se usa la selección del cursor.
+    fn text_dock_target(&self) -> Option<(u64, bool)> {
+        let is_text = |id: u64| self.page().elements.iter().any(|e| e.id == id && e.is_text());
+        if let Some(id) = self.active_block.filter(|id| is_text(*id)) {
+            return Some((id, true));
+        }
+        match self.cv.selection[..] {
+            [id] if is_text(id) => Some((id, false)),
+            _ => None,
+        }
+    }
+
+    /// Aplica un formato al cuadro de texto: a la selección del cursor si se está editando, o a
+    /// todo el texto si solo está seleccionado. Después queda en edición.
+    fn text_dock_format(&mut self, ctx: &egui::Context, id: u64, use_cursor: bool, f: Fmt) {
+        if !use_cursor {
+            self.checkpoint();
+            let n = match self.page().elements.iter().find(|e| e.id == id) {
+                Some(Element { body: Body::Text { text, .. }, .. }) => text.chars().count(),
+                _ => return,
+            };
+            let mut state = egui::text_edit::TextEditState::load(ctx, te_id(id)).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(n),
+            )));
+            state.store(ctx, te_id(id));
+            self.cv.selection.clear();
+        }
+        self.active_block = Some(id);
+        self.pending_fmt = Some(f);
+    }
+
+    /// Crea un nodo hijo conectado a la derecha del cuadro `from`, como en los mapas mentales de
+    /// FigJam, y lo deja en edición. Los hijos se apilan uno debajo de otro.
+    fn add_mind_node(&mut self, ctx: &egui::Context, from: u64) {
+        let Some(parent) = self.page().elements.iter().find(|e| e.id == from) else {
+            return;
+        };
+        let pr = parent.bbox(self.cv.th(from));
+        let color = match &parent.body {
+            Body::Text { color, .. } => *color,
+            _ => None,
+        };
+        let children_bottom = self
+            .page()
+            .elements
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Shape(s) if s.kind.is_linear() && s.bind_a == Some(from) => s.bind_b,
+                _ => None,
+            })
+            .filter_map(|c| self.page().elements.iter().find(|e| e.id == c))
+            .map(|c| c.bbox(self.cv.th(c.id)).bottom())
+            .reduce(f32::max);
+        let at = pos2(pr.right() + MIND_GAP_X, children_bottom.map_or(pr.top(), |b| b + MIND_GAP_Y));
+        self.checkpoint();
+        let node = self.new_id();
+        let line = self.new_id();
+        let style = Style { stroke: CAT_INK[1].1, width: 1.5, rough: 0, ..Style::default() };
+        let page = self.page_mut();
+        page.elements.push(Element {
+            id: line,
+            body: Body::Shape(Shape {
+                kind: ShapeKind::Line,
+                a: [pr.right(), pr.center().y],
+                b: [at.x, at.y],
+                style,
+                seed: 1,
+                bind_a: Some(from),
+                bind_b: Some(node),
+                route: Vec::new(),
+                label: String::new(),
+            }),
+        });
+        page.elements.push(Element {
+            id: node,
+            body: Body::Text { pos: [at.x, at.y], width: MIND_NODE_WIDTH, text: String::new(), color },
+        });
+        self.cv.undo.pop(); // `begin_edit` vuelve a guardar; el punto de deshacer es antes de crear.
+        self.begin_edit(ctx, node, 0);
+        self.dirty = true;
+    }
+
+    /// Dock flotante del cuadro de texto (como en FigJam): color, estilo de párrafo, negrita,
+    /// tachado, enlace, listas y nodo de mapa conceptual.
+    pub fn text_dock(&mut self, ctx: &egui::Context, view: Rect) {
+        let Some((id, use_cursor)) = self.text_dock_target() else {
+            self.cv.text_colors_open = false;
+            return;
+        };
+        if !self.cv.idle() || !matches!(self.cv.tool, Tool::Select | Tool::Text) {
+            return;
+        }
+        let Some(e) = self.page().elements.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let Body::Text { text, color, .. } = &e.body else {
+            return;
+        };
+        let r = self.cv.ts() * e.bbox(self.cv.th(id));
+        // Párrafo de referencia: el del cursor si se edita, si no la primera línea.
+        let cursor = if use_cursor {
+            egui::text_edit::TextEditState::load(ctx, te_id(id))
+                .and_then(|s| s.cursor.char_range())
+                .map_or(0, |c| c.primary.index.0)
+        } else {
+            0
+        };
+        let line = text.chars().take(cursor).filter(|c| *c == '\n').count();
+        let kind = richtext::parse_prefix(text.split('\n').nth(line).unwrap_or("")).kind;
+        let cur_color = color.unwrap_or(CAT_INK[0].1);
+        let has_color = color.is_some();
+
+        // Encima del cuadro; si no cabe, debajo.
+        let above = r.top() - 64.0 > view.top();
+        let (pos, pivot) = if above {
+            (pos2(r.left(), r.top() - 10.0), egui::Align2::LEFT_BOTTOM)
+        } else {
+            (pos2(r.left(), r.bottom() + 10.0), egui::Align2::LEFT_TOP)
+        };
+        let pos = pos2(pos.x.clamp(view.left() + 8.0, (view.right() - 460.0).max(view.left() + 8.0)), pos.y);
+
+        let mut fmt = None;
+        let mut new_color: Option<Option<[u8; 4]>> = None;
+        let mut node = false;
+        let mut toggle_colors = false;
+        let colors_open = self.cv.text_colors_open;
+        egui::Area::new(egui::Id::unique("text_dock"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .show(ctx, |ui| {
+                floating_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+                    ui.horizontal(|ui| {
+                        // Círculo de color.
+                        let (cr, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                        let c = cr.center();
+                        ui.painter().circle_filled(c, 10.0, to_color(cur_color));
+                        let ring = if colors_open { ACCENT } else { Color32::from_black_alpha(40) };
+                        ui.painter().circle_stroke(c, 13.0, egui::Stroke::new(1.5, ring));
+                        if resp.on_hover_text("Color del texto").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            toggle_colors = true;
+                        }
+                        divider(ui);
+                        // Estilo de párrafo.
+                        let styles = [
+                            (Fmt::Heading(1), richtext::Kind::Heading(1), "Título"),
+                            (Fmt::Heading(2), richtext::Kind::Heading(2), "Subtítulo"),
+                            (Fmt::Heading(3), richtext::Kind::Heading(3), "Encabezado"),
+                            (Fmt::Paragraph, richtext::Kind::Normal, "Texto"),
+                        ];
+                        let current = styles.iter().find(|(_, k, _)| *k == kind).map_or("Texto", |s| s.2);
+                        egui::ComboBox::from_id_salt(("text_dock_style", id))
+                            .selected_text(RichText::new(current).font(font(13.0, W::Medium)))
+                            .width(104.0)
+                            .show_ui(ui, |ui| {
+                                for (f, k, label) in styles {
+                                    let size = match k {
+                                        richtext::Kind::Heading(1) => 20.0,
+                                        richtext::Kind::Heading(2) => 17.0,
+                                        richtext::Kind::Heading(3) => 15.0,
+                                        _ => 13.5,
+                                    };
+                                    let w = if k == richtext::Kind::Normal { W::Regular } else { W::Semibold };
+                                    let text = RichText::new(label).font(font(size, w));
+                                    if ui.selectable_label(k == kind, text).clicked() {
+                                        fmt = Some(f);
+                                    }
+                                }
+                            });
+                        divider(ui);
+                        let glyph = |ui: &mut egui::Ui, label: RichText, tip: &str| {
+                            ui.add(egui::Button::new(label).frame(false).min_size(vec2(30.0, 30.0)))
+                                .on_hover_text(tip)
+                                .clicked()
+                        };
+                        if glyph(ui, RichText::new("B").font(font(15.0, W::Semibold)).color(LABEL), "Negrita — Ctrl+B") {
+                            fmt = Some(Fmt::Bold);
+                        }
+                        if glyph(ui, RichText::new("S").font(font(15.0, W::Medium)).color(LABEL).strikethrough(), "Tachado — Ctrl+Shift+X") {
+                            fmt = Some(Fmt::Strike);
+                        }
+                        let link = option_button(ui, false, "Enlace (Ctrl+clic para abrirlo)", |p, r, col| {
+                            let c = r.center();
+                            let st = egui::Stroke::new(1.6, col);
+                            p.rect_stroke(Rect::from_center_size(c + vec2(-3.5, 2.0), vec2(9.0, 5.5)), 2.7, st, egui::StrokeKind::Middle);
+                            p.rect_stroke(Rect::from_center_size(c + vec2(3.5, -2.0), vec2(9.0, 5.5)), 2.7, st, egui::StrokeKind::Middle);
+                        });
+                        if link.clicked() {
+                            fmt = Some(Fmt::Link);
+                        }
+                        divider(ui);
+                        let lists = [
+                            (Fmt::Bullet, richtext::Kind::Bullet, "Lista con viñetas — Ctrl+."),
+                            (Fmt::Numbered, richtext::Kind::Number(1), "Lista numerada — Ctrl+/"),
+                            (Fmt::TaskCycle, richtext::Kind::Task(false), "Lista de tareas — Ctrl+1"),
+                        ];
+                        for (f, k, tip) in lists {
+                            let sel = std::mem::discriminant(&k) == std::mem::discriminant(&kind);
+                            let resp = option_button(ui, sel, tip, |p, r, col| {
+                                for row in 0..3 {
+                                    let y = r.top() + 9.0 + row as f32 * 6.0;
+                                    let x = r.left() + 9.0;
+                                    match f {
+                                        Fmt::Bullet => {
+                                            p.circle_filled(pos2(x, y), 1.6, col);
+                                        }
+                                        Fmt::Numbered => {
+                                            p.text(pos2(x, y), egui::Align2::CENTER_CENTER, format!("{}", row + 1), font(7.5, W::Semibold), col);
+                                        }
+                                        _ => {
+                                            p.rect_stroke(Rect::from_center_size(pos2(x, y), vec2(4.0, 4.0)), 1.0, egui::Stroke::new(1.0, col), egui::StrokeKind::Middle);
+                                        }
+                                    }
+                                    p.line_segment([pos2(x + 5.0, y), pos2(r.right() - 7.0, y)], egui::Stroke::new(1.3, col));
+                                }
+                            });
+                            if resp.clicked() {
+                                fmt = Some(f);
+                            }
+                        }
+                        divider(ui);
+                        let node_btn = option_button(ui, false, "Crear nodo conectado (mapa conceptual)", |p, r, col| {
+                            let st = egui::Stroke::new(1.4, col);
+                            let a = Rect::from_center_size(r.center() + vec2(-7.0, 0.0), vec2(8.0, 7.0));
+                            let b1 = Rect::from_center_size(r.center() + vec2(8.0, -6.0), vec2(7.0, 6.0));
+                            let b2 = Rect::from_center_size(r.center() + vec2(8.0, 6.0), vec2(7.0, 6.0));
+                            for bx in [a, b1, b2] {
+                                p.rect_stroke(bx, 1.5, st, egui::StrokeKind::Middle);
+                            }
+                            p.line_segment([a.right_center(), b1.left_center()], st);
+                            p.line_segment([a.right_center(), b2.left_center()], st);
+                        });
+                        if node_btn.clicked() {
+                            node = true;
+                        }
+                    });
+                    if colors_open {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(1.0, 2.0);
+                            if color_dot(ui, to_color(CAT_INK[0].1), !has_color, false).on_hover_text("Automático").clicked() {
+                                new_color = Some(None);
+                            }
+                            for (name, c) in CAT_INK.iter().skip(1) {
+                                if color_dot(ui, to_color(*c), has_color && cur_color == *c, false).on_hover_text(*name).clicked() {
+                                    new_color = Some(Some(*c));
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+
+        if toggle_colors {
+            self.cv.text_colors_open = !self.cv.text_colors_open;
+        }
+        if let Some(c) = new_color {
+            self.checkpoint();
+            if let Some(Element { body: Body::Text { color, .. }, .. }) = self.page_mut().get_mut(id) {
+                *color = c;
+            }
+            self.dirty = true;
+            self.cv.text_colors_open = false;
+            if use_cursor {
+                self.focus_block = Some(id);
+            }
+        }
+        if let Some(f) = fmt {
+            self.text_dock_format(ctx, id, use_cursor, f);
+        }
+        if node {
+            self.add_mind_node(ctx, id);
+        }
+    }
+
     pub fn properties_panel(&mut self, ctx: &egui::Context, view: Rect) {
         let sel_kinds: Vec<&Body> = self
             .page()
@@ -4279,7 +4630,10 @@ fn zoom_controls_position(view: Rect, palette: Rect) -> Pos2 {
         Rect::from_min_size(pos2(right, bottom), size),
         Rect::from_min_size(pos2(left, top), size),
         Rect::from_min_size(pos2(right, top), size),
-        Rect::from_min_size(pos2((view.center().x - size.x / 2.0).clamp(view.left(), max_x), top), size),
+        Rect::from_min_size(
+            pos2((view.center().x - size.x / 2.0).clamp(view.left(), max_x), top),
+            size,
+        ),
     ];
     let palette_guard = if palette.is_positive() {
         palette.expand(10.0)
@@ -4289,9 +4643,7 @@ fn zoom_controls_position(view: Rect, palette: Rect) -> Pos2 {
 
     candidates
         .iter()
-        .find(|candidate| {
-            view.contains_rect(**candidate) && !palette_guard.intersects(**candidate)
-        })
+        .find(|candidate| view.contains_rect(**candidate) && !palette_guard.intersects(**candidate))
         .or_else(|| {
             candidates
                 .iter()

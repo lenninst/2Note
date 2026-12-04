@@ -4,6 +4,7 @@
 //!   `# `, `## `, `### `  títulos · `- ` viñeta · `1. ` numerada · `- [ ] ` / `- [x] ` tarea
 //! En línea:
 //!   `**negrita**` · `_cursiva_` · `++subrayado++` · `~~tachado~~` · `==resaltado==` · `` `código` ``
+//!   · `[texto](https://…)` enlace
 //!
 //! Hay dos formas de componer el texto:
 //! - *cruda*: todos los caracteres, con las marcas atenuadas (para el editor);
@@ -17,6 +18,8 @@ const DIM: Color32 = Color32::from_gray(165);
 const DONE: Color32 = Color32::from_gray(140);
 const CODE_BG: Color32 = Color32::from_gray(232);
 const MARK_BG: Color32 = Color32::from_rgb(255, 240, 120);
+/// Color de los enlaces (Catppuccin Latte Blue).
+pub const LINK: Color32 = Color32::from_rgb(30, 102, 245);
 /// Espacio reservado para dibujar la casilla de una tarea en la vista limpia.
 const BOX_PLACEHOLDER: &str = "      ";
 
@@ -102,6 +105,7 @@ struct Inline {
     strike: bool,
     mark: bool,
     code: bool,
+    link: bool,
 }
 
 /// Marcas en orden de prioridad (las de dos caracteres primero).
@@ -129,6 +133,20 @@ fn starts_at(c: &[char], i: usize, m: &str) -> bool {
     true
 }
 
+/// Enlace `[texto](url)` que empieza en `i`: devuelve (fin del texto = índice de `]`, fin total).
+fn link_at(c: &[char], i: usize) -> Option<(usize, usize)> {
+    if c.get(i) != Some(&'[') {
+        return None;
+    }
+    let close = (i + 1..c.len()).find(|k| c[*k] == ']')?;
+    if close == i + 1 || c.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = (close + 2..c.len()).find(|k| c[*k] == ')')?;
+    let url = &c[close + 2..end];
+    (!url.is_empty() && !url.iter().any(|ch| ch.is_whitespace())).then_some((close, end + 1))
+}
+
 fn has_later(c: &[char], from: usize, m: &str) -> bool {
     (from..c.len()).any(|i| starts_at(c, i, m))
 }
@@ -151,6 +169,17 @@ fn walk_inline(c: &[char], from: usize, mut emit: impl FnMut(usize, usize, Inlin
             } else {
                 i += 1;
             }
+            continue;
+        }
+        if let Some((close, end)) = link_at(c, i) {
+            if run < i {
+                emit(run, i, st, false);
+            }
+            emit(i, i + 1, st, true);
+            emit(i + 1, close, Inline { link: true, ..st }, false);
+            emit(close, end, st, true);
+            i = end;
+            run = i;
             continue;
         }
         let mut matched = false;
@@ -198,6 +227,8 @@ pub struct Composed {
     pub map: Vec<usize>,
     /// Casillas: (índice compuesto del hueco, índice crudo del carácter ` `/`x`, marcada).
     pub boxes: Vec<(usize, usize, bool)>,
+    /// Enlaces (solo en la vista limpia): rango de caracteres compuestos y dirección.
+    pub links: Vec<(std::ops::Range<usize>, String)>,
 }
 
 fn format(size: f32, heading: bool, st: Inline, dim: bool) -> TextFormat {
@@ -213,11 +244,17 @@ fn format(size: f32, heading: bool, st: Inline, dim: bool) -> TextFormat {
     } else {
         FontId::new(size, FontFamily::Name(family.into()))
     };
-    let color = if dim { DIM } else { INK };
+    let color = if dim {
+        DIM
+    } else if st.link {
+        LINK
+    } else {
+        INK
+    };
     TextFormat {
         font_id,
         color,
-        underline: if st.underline && !dim {
+        underline: if (st.underline || st.link) && !dim {
             Stroke::new(1.0, color)
         } else {
             Stroke::NONE
@@ -254,6 +291,7 @@ pub fn compose(text: &str, clean: bool) -> Composed {
     let mut job = LayoutJob::default();
     let mut map = Vec::new();
     let mut boxes = Vec::new();
+    let mut links = Vec::new();
     let mut pc = 0usize; // caracteres compuestos emitidos
     let mut raw_start = 0usize;
 
@@ -299,6 +337,42 @@ pub fn compose(text: &str, clean: bool) -> Composed {
         }
 
         let done = matches!(p.kind, Kind::Task(true));
+        if clean {
+            // Dirección de cada enlace de la línea, en orden.
+            let mut urls = Vec::new();
+            let mut k = p.len();
+            while k < chars.len() {
+                match link_at(&chars, k) {
+                    Some((close, end)) => {
+                        urls.push(chars[close + 2..end - 1].iter().collect::<String>());
+                        k = end;
+                    }
+                    None => k += 1,
+                }
+            }
+            urls.reverse();
+            let pc_ref = &mut pc;
+            walk_inline(&chars, p.len(), |s, e, st, is_marker| {
+                if is_marker {
+                    return;
+                }
+                let mut f = format(size, heading, st, false);
+                if done {
+                    f.color = DONE;
+                    f.strikethrough = Stroke::new(1.0, DONE);
+                }
+                let piece: String = chars[s..e].iter().collect();
+                let start = *pc_ref;
+                *pc_ref += push(&mut job, &mut map, &piece, raw_start + s, true, f);
+                if st.link {
+                    if let Some(url) = urls.pop() {
+                        links.push((start..*pc_ref, url));
+                    }
+                }
+            });
+            raw_start += chars.len() + 1;
+            continue;
+        }
         walk_inline(&chars, p.len(), |s, e, st, is_marker| {
             if is_marker && clean {
                 return;
@@ -318,7 +392,7 @@ pub fn compose(text: &str, clean: bool) -> Composed {
         job.append("", 0.0, format(TEXT_SIZE, false, Inline::default(), false));
     }
     map.push(text.chars().count());
-    Composed { job, map, boxes }
+    Composed { job, map, boxes, links }
 }
 
 // ---------- Comandos de formato ----------
@@ -331,6 +405,8 @@ pub enum Fmt {
     Strike,
     Mark,
     Code,
+    /// Convierte la selección en `[texto](https://)` y deja seleccionada la dirección.
+    Link,
     Heading(u8),
     Paragraph,
     Bullet,
@@ -430,6 +506,16 @@ pub fn apply(text: &mut String, a: usize, b: usize, cmd: Fmt) -> (usize, usize) 
     };
     if let Some(m) = inline {
         return toggle_inline(text, a, b, m);
+    }
+    if cmd == Fmt::Link {
+        let mut c: Vec<char> = text.chars().collect();
+        let label: String = if a == b { "enlace".into() } else { c[a..b].iter().collect() };
+        let url = "https://";
+        let ins: Vec<char> = format!("[{label}]({url})").chars().collect();
+        c.splice(a..b, ins);
+        *text = c.into_iter().collect();
+        let url_start = a + 1 + label.chars().count() + 2;
+        return (url_start, url_start + url.chars().count());
     }
     match cmd {
         Fmt::Indent => transform_lines(text, a, b, |l| (format!("    {l}"), 0, 4)),
@@ -531,6 +617,21 @@ mod tests {
         let c = compose("- [ ] **hola** mundo_x_y", true);
         assert_eq!(c.job.text, format!("{BOX_PLACEHOLDER}hola mundo_x_y"));
         assert_eq!(c.boxes.len(), 1);
+    }
+
+    #[test]
+    fn links() {
+        let t = "ver [docs](https://x.y) ya";
+        let raw = compose(t, false);
+        assert_eq!(raw.job.text, t);
+        let c = compose(t, true);
+        assert_eq!(c.job.text, "ver docs ya");
+        assert_eq!(c.links, vec![(4..8, "https://x.y".to_string())]);
+
+        let mut s = String::from("hola mundo");
+        let (a, z) = apply(&mut s, 5, 10, Fmt::Link);
+        assert_eq!(s, "hola [mundo](https://)");
+        assert_eq!(s.chars().skip(a).take(z - a).collect::<String>(), "https://");
     }
 
     #[test]

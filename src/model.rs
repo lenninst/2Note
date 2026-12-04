@@ -155,6 +155,9 @@ pub enum Body {
         pos: [f32; 2],
         width: f32,
         text: String,
+        /// Color del texto; `None` = tinta por defecto.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 4]>,
     },
     Image {
         file: String,
@@ -443,6 +446,7 @@ impl Page {
                     pos: b.pos,
                     width: b.width,
                     text: b.text,
+                    color: None,
                 },
             });
         let migrated: Vec<Element> = images.chain(ink).chain(text).collect();
