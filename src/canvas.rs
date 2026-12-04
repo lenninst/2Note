@@ -803,7 +803,7 @@ fn spec_mode(vim: bool, insert: bool) -> (&'static str, Color32) {
     match (vim, insert) {
         (true, true) => ("INSERT", Color32::from_rgb(0x40, 0xa0, 0x2b)),
         (true, false) => ("NORMAL", Color32::from_rgb(0x1e, 0x66, 0xf5)),
-        (false, _) => ("MARKDOWN", Color32::from_rgb(0x88, 0x39, 0xef)),
+        (false, _) => ("EDIT", Color32::from_rgb(0x88, 0x39, 0xef)),
     }
 }
 
@@ -815,7 +815,9 @@ fn spec_position(text: &str, cursor: usize) -> String {
     format!("{line}:{col}")
 }
 
-/// Barra de estado al estilo lualine: modo en un bloque de color con punta, título y posición.
+/// Lualine al estilo LunarVim: plana, sin separadores de flecha. A la izquierda el bloque del
+/// modo y el archivo; a la derecha el tipo de archivo, `línea:columna` y la barra de progreso.
+/// `progress` va de 0 (inicio) a 1 (final). Devuelve el rectángulo del bloque del modo.
 fn paint_statusline(
     p: &egui::Painter,
     bar: Rect,
@@ -823,81 +825,99 @@ fn paint_statusline(
     mode_color: Color32,
     title: &str,
     position: &str,
+    progress: f32,
     z: f32,
 ) -> Rect {
-    let h = bar.height();
-    let radius = h / 2.0;
-    let surface = Color32::from_rgb(0xe6, 0xe9, 0xef); // Latte Surface0 aclarado
-    let text = Color32::from_rgb(0x4c, 0x4f, 0x69); // Latte Text
-    p.rect_filled(bar, radius, surface);
+    let bg = Color32::from_rgb(0xf3, 0xf4, 0xf6);
+    let fg = Color32::from_rgb(0x5c, 0x5f, 0x77); // Latte Subtext1
+    let dim = Color32::from_rgb(0x9c, 0xa0, 0xb0); // Latte Overlay0
+    let mono = egui::FontId::monospace(10.5 * z);
+    let radius = 4.0 * z;
+    let pad = 8.0 * z;
+    p.rect_filled(bar, radius, bg);
 
-    // Bloque del modo, con punta hacia la derecha (separador «powerline»).
-    let mode_font = font(10.5 * z, W::Semibold);
-    let mode_w = p.layout_no_wrap(mode.to_owned(), mode_font.clone(), Color32::WHITE).size().x + 22.0 * z;
-    let block = Rect::from_min_size(bar.min, vec2(mode_w, h));
+    // Modo: bloque de color con el texto en negrita blanca.
+    let mode_font = egui::FontId::new(10.5 * z, egui::FontFamily::Name("tn-b".into()));
+    let mode_w = p.layout_no_wrap(mode.to_owned(), mode_font.clone(), Color32::WHITE).size().x + 2.0 * pad;
+    let block = Rect::from_min_size(bar.min, vec2(mode_w, bar.height()));
     p.rect_filled(block, egui::CornerRadius { nw: radius as u8, sw: radius as u8, ne: 0, se: 0 }, mode_color);
-    let tip = h * 0.45;
-    p.add(egui::Shape::convex_polygon(
-        vec![block.right_top(), pos2(block.right() + tip, block.center().y), block.right_bottom()],
-        mode_color,
-        egui::Stroke::NONE,
-    ));
     p.text(block.center(), egui::Align2::CENTER_CENTER, mode, mode_font, Color32::WHITE);
 
-    // Título en el centro-izquierda y posición a la derecha, también con su bloque.
-    let small = font(10.5 * z, W::Medium);
-    let pos_w = p.layout_no_wrap(position.to_owned(), small.clone(), Color32::WHITE).size().x + 20.0 * z;
-    let pos_block = Rect::from_min_max(pos2(bar.right() - pos_w, bar.top()), bar.max);
-    let title_x = block.right() + tip + 10.0 * z;
-    let title_clip = Rect::from_min_max(pos2(title_x, bar.top()), pos2(pos_block.left() - tip - 6.0 * z, bar.bottom()));
-    let name = if title.trim().is_empty() { "sin título" } else { title };
-    p.with_clip_rect(title_clip.intersect(p.clip_rect())).text(
-        pos2(title_x, bar.center().y),
-        egui::Align2::LEFT_CENTER,
-        format!("{name}  ·  md"),
-        small.clone(),
-        text,
+    // Derecha, de fuera hacia dentro: progreso, posición y tipo de archivo.
+    let mut x = bar.right() - pad;
+    let track = Rect::from_min_max(pos2(x - 5.0 * z, bar.top() + 4.0 * z), pos2(x, bar.bottom() - 4.0 * z));
+    p.rect_filled(track, 1.5 * z, dim.gamma_multiply(0.35));
+    let thumb_h = (track.height() * 0.35).max(2.0);
+    let thumb_y = track.top() + (track.height() - thumb_h) * progress.clamp(0.0, 1.0);
+    p.rect_filled(
+        Rect::from_min_size(pos2(track.left(), thumb_y), vec2(track.width(), thumb_h)),
+        1.5 * z,
+        mode_color,
     );
-    let pos_color = mode_color.gamma_multiply(0.85);
-    p.rect_filled(pos_block, egui::CornerRadius { nw: 0, sw: 0, ne: radius as u8, se: radius as u8 }, pos_color);
-    p.add(egui::Shape::convex_polygon(
-        vec![pos_block.left_top(), pos_block.left_bottom(), pos2(pos_block.left() - tip, pos_block.center().y)],
-        pos_color,
-        egui::Stroke::NONE,
-    ));
-    p.text(pos_block.center(), egui::Align2::CENTER_CENTER, position, small, Color32::WHITE);
+    x = track.left() - pad;
+    for (text, color) in [(position, fg), ("markdown", dim)] {
+        let g = p.layout_no_wrap(text.to_owned(), mono.clone(), color);
+        let w = g.size().x;
+        p.galley(pos2(x - w, bar.center().y - g.size().y / 2.0), g, color);
+        x -= w + 2.0 * pad;
+    }
+
+    // Archivo (título), recortado para no pisar la parte derecha.
+    let name = if title.trim().is_empty() { "sin-titulo.md".to_owned() } else { format!("{}.md", title.trim()) };
+    let left = block.right() + pad;
+    let clip = Rect::from_min_max(pos2(left, bar.top()), pos2(x + pad, bar.bottom()));
+    p.with_clip_rect(clip.intersect(p.clip_rect())).text(
+        pos2(left, bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        mono,
+        fg,
+    );
     block
 }
 
-/// Botón «Guardar» en forma de píldora, con una marca de verificación dibujada (sin disquete).
+/// Botón principal al estilo de Linear: compacto, índigo, radio 6, texto medio de 13 px y el
+/// atajo como pista atenuada. Sin icono.
 fn save_button(ui: &mut egui::Ui, z: f32) -> Response {
-    let label = "Guardar";
-    let f = font(12.5 * z, W::Semibold);
-    let text_w = ui.painter().layout_no_wrap(label.to_owned(), f.clone(), Color32::WHITE).size().x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 46.0 * z, 28.0 * z), Sense::click());
-    let radius = 14.0 * z;
-    let hot = resp.hovered();
-    let base = Color32::from_rgb(0x1e, 0x66, 0xf5);
-    let fill = if resp.is_pointer_button_down_on() {
-        base.gamma_multiply(0.8)
-    } else if hot {
-        Color32::from_rgb(0x34, 0x78, 0xff)
-    } else {
-        base
-    };
+    let indigo = Color32::from_rgb(0x5e, 0x6a, 0xd2);
+    let label_font = font(13.0 * z, W::Medium);
+    let hint_font = font(11.5 * z, W::Medium);
     let p = ui.painter();
-    if hot {
-        p.rect_filled(rect.translate(vec2(0.0, 2.0 * z)), radius, base.gamma_multiply(0.25));
-    }
+    let label = p.layout_no_wrap("Guardar".to_owned(), label_font, Color32::WHITE);
+    let hint = p.layout_no_wrap("Ctrl S".to_owned(), hint_font, Color32::from_white_alpha(150));
+    let (px, gap) = (12.0 * z, 8.0 * z);
+    let size = vec2(px + label.size().x + gap + hint.size().x + px, 28.0 * z);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        Color32::from_rgb(0x52, 0x5d, 0xc4)
+    } else if resp.hovered() {
+        Color32::from_rgb(0x6e, 0x79, 0xd6)
+    } else {
+        indigo
+    };
+    let radius = 6.0 * z;
+    let p = ui.painter();
+    // Sombra corta y borde interior claro, como los botones de Linear.
+    p.rect_filled(rect.translate(vec2(0.0, 1.0 * z)), radius, Color32::from_black_alpha(28));
     p.rect_filled(rect, radius, fill);
-    // Marca de verificación dentro de un círculo claro.
-    let c = pos2(rect.left() + 16.0 * z, rect.center().y);
-    p.circle_filled(c, 7.5 * z, Color32::from_white_alpha(60));
-    let st = egui::Stroke::new(1.8 * z, Color32::WHITE);
-    p.add(egui::Shape::line(vec![c + vec2(-3.4, 0.2) * z, c + vec2(-1.0, 2.6) * z, c + vec2(3.6, -2.4) * z], st));
-    p.text(pos2(rect.left() + 29.0 * z, rect.center().y), egui::Align2::LEFT_CENTER, label, f, Color32::WHITE);
+    p.rect_stroke(rect, radius, egui::Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+    let y = rect.center().y;
+    let label_pos = pos2(rect.left() + px, y - label.size().y / 2.0);
+    let hint_pos = pos2(label_pos.x + label.size().x + gap, y - hint.size().y / 2.0);
+    p.galley(label_pos, label, Color32::WHITE);
+    p.galley(hint_pos, hint, Color32::from_white_alpha(150));
     resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Guardar y cerrar — Ctrl+S guarda sin cerrar")
+        .on_hover_text("Guardar y cerrar · Ctrl+S guarda sin cerrar")
+}
+
+/// Posición relativa del cursor en el documento (0 = inicio, 1 = final), para la barra de progreso.
+fn spec_progress(text: &str, cursor: usize) -> f32 {
+    let total = text.matches('\n').count();
+    if total == 0 {
+        return 0.0;
+    }
+    let line = text.chars().take(cursor).filter(|c| *c == '\n').count();
+    line as f32 / total as f32
 }
 
 fn spec_source_id(id: u64) -> egui::Id {
@@ -2133,9 +2153,13 @@ impl TwoNote {
                                 .with_clip_rect(doc_clip.intersect(painter.clip_rect()))
                                 .galley(r.min + vec2(22.0, 74.0) * z, galley, LABEL);
                             let bar = spec_status_rect(r, z);
-                            let (mode, mode_color) = spec_mode(*vim_mode, false);
+                            let (mode, mode_color) = if *vim_mode {
+                                spec_mode(true, false)
+                            } else {
+                                ("VIEW", Color32::from_rgb(0x7c, 0x7f, 0x93))
+                            };
                             let lines = markdown.split('\n').count();
-                            paint_statusline(&painter, bar, mode, mode_color, title, &format!("{lines} líneas"), z);
+                            paint_statusline(&painter, bar, mode, mode_color, title, &format!("{lines}L"), 0.0, z);
                         }
                     }
                     Body::Ink {
@@ -2304,7 +2328,8 @@ impl TwoNote {
                 ui.set_clip_rect(clip);
                 let (rect, resp) = ui.allocate_exact_size(bar.size(), Sense::click());
                 let position = spec_position(&markdown, cursor);
-                let block = paint_statusline(ui.painter(), rect, mode, mode_color, &title, &position, z);
+                let progress = spec_progress(&markdown, cursor);
+                let block = paint_statusline(ui.painter(), rect, mode, mode_color, &title, &position, progress, z);
                 let on_block = resp.hover_pos().is_some_and(|p| block.contains(p));
                 let tip = if vim_mode { "Desactivar modo vim" } else { "Activar modo vim" };
                 if on_block {
@@ -5048,7 +5073,9 @@ mod tests {
         assert_eq!(spec_position("hola\nmundo", 7), "2:3");
         assert_eq!(spec_mode(true, true).0, "INSERT");
         assert_eq!(spec_mode(true, false).0, "NORMAL");
-        assert_eq!(spec_mode(false, true).0, "MARKDOWN");
+        assert_eq!(spec_mode(false, true).0, "EDIT");
+        assert_eq!(spec_progress("a\nb\nc", 0), 0.0);
+        assert_eq!(spec_progress("a\nb\nc", 4), 1.0);
     }
 
     #[test]
