@@ -198,7 +198,19 @@ pub enum Body {
         #[serde(default)]
         vim_mode: bool,
     },
+    /// Nota adhesiva (como los stickies de FigJam): un cuadrado de color con texto que se ajusta
+    /// solo a su tamaño.
+    Sticky {
+        pos: [f32; 2],
+        /// Lado del cuadrado.
+        size: f32,
+        text: String,
+        color: [u8; 4],
+    },
 }
+
+pub const STICKY_SIZE: f32 = 220.0;
+pub const STICKY_MIN: f32 = 80.0;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Element {
@@ -241,6 +253,10 @@ impl Element {
     }
 
     /// Elementos que se editan escribiendo (texto normal y artístico).
+    pub fn is_sticky(&self) -> bool {
+        matches!(self.body, Body::Sticky { .. })
+    }
+
     /// Figura cerrada que admite una etiqueta de texto dentro.
     pub fn is_labelable(&self) -> bool {
         matches!(&self.body, Body::Shape(s) if !s.kind.is_linear())
@@ -269,6 +285,7 @@ impl Element {
                 Rect::from_min_size(p([rect[0], rect[1]]), vec2(rect[2], rect[3]))
             }
             Body::Spec { pos, size, .. } => Rect::from_min_size(p(*pos), vec2(size[0], size[1])),
+            Body::Sticky { pos, size, .. } => Rect::from_min_size(p(*pos), vec2(*size, *size)),
             Body::Image { pos, size, .. } => Rect::from_min_size(p(*pos), vec2(size[0], size[1])),
             Body::Ink { points, width, .. } => {
                 let r = Rect::from_points(&points.iter().map(|q| p(*q)).collect::<Vec<_>>());
@@ -284,7 +301,8 @@ impl Element {
             Body::Text { pos, .. }
             | Body::Image { pos, .. }
             | Body::Artistic { pos, .. }
-            | Body::Spec { pos, .. } => mv(pos),
+            | Body::Spec { pos, .. }
+            | Body::Sticky { pos, .. } => mv(pos),
             Body::Section { rect, .. } => {
                 rect[0] += d.x;
                 rect[1] += d.y;
@@ -340,6 +358,11 @@ impl Element {
             Body::Spec { pos, size, .. } => {
                 *pos = [to.min.x, to.min.y];
                 *size = [to.width().max(280.0), to.height().max(220.0)];
+            }
+            Body::Sticky { pos, size, .. } => {
+                // Siempre cuadrada: manda el lado mayor.
+                *pos = [to.min.x, to.min.y];
+                *size = to.width().max(to.height()).max(STICKY_MIN);
             }
             Body::Ink { points, .. } => points.iter_mut().for_each(map),
             Body::Shape(s) => {
@@ -461,6 +484,7 @@ impl Page {
         self.elements.iter().filter_map(|e| match &e.body {
             Body::Text { text, .. } | Body::Artistic { text, .. } => Some(text.as_str()),
             Body::Spec { markdown, .. } => Some(markdown.as_str()),
+            Body::Sticky { text, .. } => Some(text.as_str()),
             Body::Shape(s) if !s.label.is_empty() => Some(s.label.as_str()),
             _ => None,
         })
@@ -625,6 +649,20 @@ mod tests {
         e.translate(vec2(10.0, 10.0));
         let back: Element = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert!(matches!(&back.body, Body::Shape(s) if s.label == "Inicio" && s.a == [10.0, 10.0]));
+    }
+
+    #[test]
+    fn sticky_stays_square_and_roundtrips() {
+        let mut e = Element {
+            id: 9,
+            body: Body::Sticky { pos: [0.0, 0.0], size: STICKY_SIZE, text: "Idea".into(), color: [255, 217, 102, 255] },
+        };
+        e.map_box(e.bbox(Vec2::ZERO), Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 260.0)));
+        assert_eq!(e.bbox(Vec2::ZERO), Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 300.0)));
+        e.map_box(e.bbox(Vec2::ZERO), Rect::from_min_size(pos2(10.0, 10.0), vec2(5.0, 5.0)));
+        assert_eq!(e.bbox(Vec2::ZERO).width(), STICKY_MIN);
+        let back: Element = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert!(back.is_sticky() && back == e);
     }
 
     #[test]

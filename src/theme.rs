@@ -182,6 +182,7 @@ pub enum Icon {
     ArtisticText,
     Section,
     Spec,
+    Sticky,
     Lock { locked: bool },
     Ruled,
 }
@@ -349,6 +350,24 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 [pos2(r.left(), r.top() + 4.0), pos2(r.left(), r.bottom())],
                 Stroke::new(1.4, color),
             );
+        }
+        Icon::Sticky => {
+            // Nota adhesiva: cuadrado con la esquina inferior derecha doblada.
+            let r = Rect::from_center_size(c, vec2(15.0, 15.0));
+            let fold = 5.0;
+            let pts = vec![
+                r.left_top(),
+                r.right_top(),
+                pos2(r.right(), r.bottom() - fold),
+                pos2(r.right() - fold, r.bottom()),
+                r.left_bottom(),
+                r.left_top(),
+            ];
+            p.add(Shape::line(pts, st));
+            p.add(Shape::line(
+                vec![pos2(r.right(), r.bottom() - fold), pos2(r.right() - fold, r.bottom() - fold), pos2(r.right() - fold, r.bottom())],
+                Stroke::new(1.3, color),
+            ));
         }
         Icon::Spec => {
             let r = Rect::from_center_size(c, vec2(13.0, 17.0));

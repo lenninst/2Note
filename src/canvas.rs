@@ -3,6 +3,7 @@
 //! orden de capas, panel de propiedades y fondo de hoja.
 
 use crate::model::{
+    STICKY_SIZE,
     artistic_estimate, Background, Body, Dash, Element, Fill, Page, Shape, ShapeKind, Style,
     ARTISTIC_DEFAULT, ARTISTIC_MAX, ARTISTIC_MIN, BLOCK_WIDTH, TEXT_PAD,
 };
@@ -40,6 +41,8 @@ pub enum Tool {
     Artistic,
     Section,
     Spec,
+    /// Nota adhesiva (sticky de FigJam).
+    Sticky,
     Eraser,
 }
 
@@ -67,7 +70,7 @@ impl Tool {
 }
 
 /// (herramienta, icono, atajos, descripción) en el orden de la paleta.
-const TOOLS: [(Tool, Icon, &str, &str); 14] = [
+const TOOLS: [(Tool, Icon, &str, &str); 15] = [
     (Tool::Select, Icon::Cursor, "1", "Selección — V o 1"),
     (Tool::Hand, Icon::Hand, "H", "Mano: mover la hoja — H (o Espacio + arrastrar)"),
     (Tool::Rect, Icon::Rect, "2", "Rectángulo — R o 2"),
@@ -86,10 +89,12 @@ const TOOLS: [(Tool, Icon, &str, &str); 14] = [
     ),
     (Tool::Section, Icon::Section, "⇧S", "Sección — arrastra para crear un marco; los elementos dentro quedan asociados"),
     (Tool::Spec, Icon::Spec, "⇧D", "Spec — crea un documento Markdown en el lienzo"),
+    (Tool::Sticky, Icon::Sticky, "S", "Nota adhesiva — S\nUn clic pone una nota; elige su color en la barra"),
     (Tool::Eraser, Icon::Eraser, "0", "Borrador — E o 0"),
 ];
 
-const TOOL_KEYS: [(Key, Tool); 19] = [
+const TOOL_KEYS: [(Key, Tool); 20] = [
+    (Key::S, Tool::Sticky),
     (Key::V, Tool::Select),
     (Key::Num1, Tool::Select),
     (Key::H, Tool::Hand),
@@ -269,6 +274,8 @@ pub struct CanvasState {
     spec_vim_insert: bool,
     /// Momento del último Esc en el spec (para detectar Esc Esc).
     spec_last_esc: Option<f64>,
+    /// Color de la próxima nota adhesiva.
+    pub sticky_color: [u8; 4],
     views: HashMap<u64, TextView>,
     /// Casillas visibles: (rect en página, id del texto, índice crudo, marcada).
     boxes: Vec<(Rect, u64, usize, bool)>,
@@ -317,6 +324,7 @@ impl Default for CanvasState {
             spec_focus_pending: false,
             spec_vim_insert: false,
             spec_last_esc: None,
+            sticky_color: STICKY_COLORS[0].1,
             views: HashMap::new(),
             boxes: Vec::new(),
             links: Vec::new(),
@@ -790,6 +798,55 @@ fn append_spec_inline(
     }
 }
 
+// ---------- Notas adhesivas ----------
+
+/// Colores de las notas, como la paleta de stickies de FigJam.
+const STICKY_COLORS: [(&str, [u8; 4]); 8] = [
+    ("Amarillo", [255, 217, 102, 255]),
+    ("Naranja", [255, 194, 138, 255]),
+    ("Verde", [179, 239, 189, 255]),
+    ("Turquesa", [181, 232, 240, 255]),
+    ("Azul", [168, 218, 255, 255]),
+    ("Morado", [215, 194, 255, 255]),
+    ("Rosa", [255, 194, 236, 255]),
+    ("Gris", [230, 230, 230, 255]),
+];
+const STICKY_PAD: f32 = 16.0;
+/// Tamaños de letra que se prueban (de mayor a menor) hasta que el texto cabe en la nota.
+const STICKY_FONT_SIZES: [f32; 9] = [28.0, 24.0, 21.0, 18.0, 16.0, 14.0, 12.0, 11.0, 10.0];
+
+/// Tamaño de letra (a 100 %) con el que `text` cabe en una nota de lado `side`, como en FigJam.
+fn sticky_font_size(fonts: &mut egui::epaint::text::FontsView<'_>, text: &str, side: f32) -> f32 {
+    let inner = side - 2.0 * STICKY_PAD;
+    for size in STICKY_FONT_SIZES {
+        let job = sticky_job(text, size, inner, 1.0);
+        if fonts.layout_job(job).size().y <= inner {
+            return size;
+        }
+    }
+    STICKY_FONT_SIZES[STICKY_FONT_SIZES.len() - 1]
+}
+
+fn sticky_job(text: &str, size: f32, inner: f32, z: f32) -> egui::text::LayoutJob {
+    egui::text::LayoutJob::simple(text.to_owned(), font(size * z, W::Medium), LABEL, inner * z)
+}
+
+/// Pinta el papel de la nota (sombra suave y color) en el rectángulo de pantalla `r`.
+fn paint_sticky_paper(p: &egui::Painter, r: Rect, color: [u8; 4], z: f32, ghost: bool) {
+    let radius = (4.0 * z).max(1.0);
+    if !ghost {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, (4.0 * z).round().clamp(0.0, 127.0) as i8],
+            blur: (14.0 * z).round().clamp(0.0, 255.0) as u8,
+            spread: 0,
+            color: Color32::from_black_alpha(32),
+        };
+        p.add(shadow.as_shape(r, radius));
+    }
+    let fill = to_color(color);
+    p.rect_filled(r, radius, if ghost { fill.gamma_multiply(0.55) } else { fill });
+}
+
 /// Dos Esc separados por menos de esto salen del spec.
 const DOUBLE_ESC_SECS: f64 = 0.5;
 
@@ -948,7 +1005,11 @@ fn ink_hit(points: &[[f32; 2]], width: f32, p: Pos2, tol: f32) -> bool {
 fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
     match &e.body {
         Body::Section { .. } => e.bbox(h).contains(p),
-        Body::Text { .. } | Body::Image { .. } | Body::Artistic { .. } | Body::Spec { .. } => {
+        Body::Text { .. }
+        | Body::Image { .. }
+        | Body::Artistic { .. }
+        | Body::Spec { .. }
+        | Body::Sticky { .. } => {
             e.bbox(h).expand(2.0).contains(p)
         }
         Body::Ink { points, width, .. } => ink_hit(points, *width, p, tol),
@@ -984,7 +1045,7 @@ fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
             all.into_iter()
                 .filter(|(hd, _)| match &e.body {
                     Body::Text { .. } => matches!(hd, Handle::E | Handle::W),
-                    Body::Image { .. } | Body::Artistic { .. } | Body::Spec { .. } => {
+                    Body::Image { .. } | Body::Artistic { .. } | Body::Spec { .. } | Body::Sticky { .. } => {
                         hd.is_corner()
                     }
                     _ => true,
@@ -1574,6 +1635,149 @@ impl TwoNote {
         }
     }
 
+    /// Pone una nota adhesiva centrada en `at` y la deja lista para escribir.
+    fn create_sticky(&mut self, ctx: &egui::Context, at: Pos2) {
+        self.checkpoint();
+        let id = self.new_id();
+        let half = STICKY_SIZE / 2.0;
+        let color = self.cv.sticky_color;
+        self.page_mut().elements.push(Element {
+            id,
+            body: Body::Sticky {
+                pos: [(at.x - half).max(0.0), (at.y - half).max(0.0)],
+                size: STICKY_SIZE,
+                text: String::new(),
+                color,
+            },
+        });
+        self.cv.undo.pop(); // `begin_edit` vuelve a guardar; el punto de deshacer es antes de crear.
+        self.begin_edit(ctx, id, 0);
+        self.dirty = true;
+        if !self.cv.locked {
+            self.cv.tool = Tool::Select;
+        }
+    }
+
+    fn edit_sticky(&mut self, ctx: &egui::Context, id: u64) {
+        let end = match self.page().elements.iter().find(|e| e.id == id) {
+            Some(Element { body: Body::Sticky { text, .. }, .. }) => text.chars().count(),
+            _ => return,
+        };
+        self.begin_edit(ctx, id, end);
+    }
+
+    /// Editor de una nota: el texto se escribe dentro y la letra se reduce para que quepa.
+    /// A diferencia del texto normal, la nota no se borra si queda vacía.
+    fn sticky_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
+        let tid = te_id(id);
+        if ctx.memory(|m| m.has_focus(tid)) {
+            self.active_block = Some(id);
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                ctx.memory_mut(|m| m.surrender_focus(tid));
+                self.cv.selection = vec![id];
+            }
+        }
+        let focus_now = self.focus_block == Some(id);
+        let (ts, z) = (self.cv.ts(), self.cv.zoom);
+        let Some(Element { body: Body::Sticky { pos, size, text, .. }, .. }) = self.page_mut().get_mut(id) else {
+            return;
+        };
+        let side = *size;
+        let r = ts * Rect::from_min_size(pos2(pos[0], pos[1]), vec2(side, side));
+        let inner = side - 2.0 * STICKY_PAD;
+        let fs = ui.fonts_mut(|f| sticky_font_size(f, text, side));
+        let body = Rect::from_min_size(r.min + vec2(STICKY_PAD, STICKY_PAD) * z, vec2(inner, inner) * z);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        child.set_clip_rect(body.expand(STICKY_PAD * z * 0.5).intersect(ui.clip_rect()));
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+            ui.fonts_mut(|f| f.layout_job(sticky_job(buf.as_str(), fs, inner, z)))
+        };
+        let resp = child.add(
+            egui::TextEdit::multiline(text)
+                .id(tid)
+                .frame(egui::Frame::NONE)
+                .font(font(fs * z, W::Medium))
+                .text_color(LABEL)
+                .desired_width(inner * z)
+                .desired_rows(1)
+                .lock_focus(true)
+                .layouter(&mut layouter),
+        );
+        if resp.changed() {
+            self.dirty = true;
+        }
+        if focus_now {
+            resp.request_focus();
+            self.focus_block = None;
+        }
+        if resp.lost_focus() {
+            self.active_block = None;
+        }
+    }
+
+    /// Notas seleccionadas.
+    fn selected_stickies(&self) -> Vec<u64> {
+        self.page()
+            .elements
+            .iter()
+            .filter(|e| e.is_sticky() && self.cv.selection.contains(&e.id))
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Barra de colores de las notas, sobre la paleta: para la próxima nota o para las seleccionadas.
+    fn sticky_bar(&mut self, ctx: &egui::Context, view: Rect) {
+        let anchor = if self.cv.palette_rect.is_positive() {
+            self.cv.palette_rect.center_top() - vec2(0.0, 8.0)
+        } else {
+            view.center_bottom() - vec2(0.0, 80.0)
+        };
+        let selected = self.selected_stickies();
+        let current = selected
+            .first()
+            .and_then(|id| self.page().elements.iter().find(|e| e.id == *id))
+            .and_then(|e| match &e.body {
+                Body::Sticky { color, .. } => Some(*color),
+                _ => None,
+            })
+            .unwrap_or(self.cv.sticky_color);
+        let mut pick = None;
+        egui::Area::new(egui::Id::unique("sticky_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .show(ctx, |ui| {
+                floating_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
+                        for (name, c) in STICKY_COLORS {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                            let sq = Rect::from_center_size(rect.center(), vec2(20.0, 20.0));
+                            if c == current {
+                                ui.painter().rect_stroke(sq.expand(3.0), 6.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                            }
+                            ui.painter().rect_filled(sq, 4.0, to_color(c));
+                            ui.painter().rect_stroke(sq, 4.0, egui::Stroke::new(1.0, Color32::from_black_alpha(20)), egui::StrokeKind::Inside);
+                            if resp.on_hover_text(name).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                pick = Some(c);
+                            }
+                        }
+                    });
+                });
+            });
+        let Some(c) = pick else { return };
+        self.cv.sticky_color = c;
+        if !selected.is_empty() {
+            self.checkpoint();
+            for id in selected {
+                if let Some(Element { body: Body::Sticky { color, .. }, .. }) = self.page_mut().get_mut(id) {
+                    *color = c;
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
     fn create_spec(&mut self, at: Pos2) {
         self.checkpoint();
         let id = self.new_id();
@@ -2004,6 +2208,17 @@ impl TwoNote {
                     continue;
                 }
                 match &e.body {
+                    Body::Sticky { pos, size, text, color } => {
+                        let r = ts * Rect::from_min_size(pos2(pos[0], pos[1]), vec2(*size, *size));
+                        paint_sticky_paper(&painter, r, *color, z, false);
+                        if Some(e.id) != editing && !text.is_empty() {
+                            let inner = size - 2.0 * STICKY_PAD;
+                            let fs = ui.fonts_mut(|f| sticky_font_size(f, text, *size));
+                            let galley = ui.fonts_mut(|f| f.layout_job(sticky_job(text, fs, inner, z)));
+                            let clip = r.shrink(STICKY_PAD * z * 0.5).intersect(painter.clip_rect());
+                            painter.with_clip_rect(clip).galley(r.min + vec2(STICKY_PAD, STICKY_PAD) * z, galley, LABEL);
+                        }
+                    }
                     Body::Text { pos, width, text, color } => {
                         if Some(e.id) == editing {
                             continue;
@@ -2163,7 +2378,7 @@ impl TwoNote {
         self.page()
             .elements
             .iter()
-            .filter(|e| e.is_editable() || e.is_labelable())
+            .filter(|e| e.is_editable() || e.is_labelable() || e.is_sticky())
             .map(|e| e.id)
             .find(|id| self.focus_block == Some(*id) || ctx.memory(|m| m.has_focus(te_id(*id))))
     }
@@ -2536,6 +2751,9 @@ impl TwoNote {
                 {
                     self.edit_at(ctx, id, l)
                 }
+                Some(id) if self.page().elements.iter().any(|e| e.id == id && e.is_sticky()) => {
+                    self.edit_sticky(ctx, id)
+                }
                 // Doble clic dentro de una figura cerrada: escribir su etiqueta.
                 _ if self.label_target(l).is_some() => {
                     let id = self.label_target(l).unwrap_or_default();
@@ -2671,6 +2889,7 @@ impl TwoNote {
             },
             Tool::Section => self.cv.drag = Drag::SectionCreate { start: l, end: l },
             Tool::Spec => self.create_spec(l),
+            Tool::Sticky => self.create_sticky(ctx, l),
             Tool::Pen | Tool::Highlighter => {
                 self.cv.current = vec![l];
                 self.cv.drag = Drag::Ink;
@@ -2789,8 +3008,8 @@ impl TwoNote {
                         }
                     }
                     _ => {
-                        let keep =
-                            shift || matches!(e.body, Body::Image { .. } | Body::Artistic { .. });
+                        let keep = shift
+                            || matches!(e.body, Body::Image { .. } | Body::Artistic { .. } | Body::Sticky { .. });
                         let to = resize_box(start_box, handle, l, keep);
                         e.map_box(start_box, to);
                     }
@@ -3065,6 +3284,10 @@ impl TwoNote {
         }
         if self.page().elements.iter().any(|e| e.id == id && e.is_labelable()) {
             self.label_editor(ui, ctx, id);
+            return;
+        }
+        if self.page().elements.iter().any(|e| e.id == id && e.is_sticky()) {
+            self.sticky_editor(ui, ctx, id);
             return;
         }
         let tid = te_id(id);
@@ -3488,6 +3711,14 @@ impl TwoNote {
             }
         }
 
+        // Nota adhesiva: vista previa bajo el puntero.
+        if self.cv.tool == Tool::Sticky && self.cv.idle() && bg.hovered() {
+            if let Some(p) = pointer {
+                let r = ts * Rect::from_center_size(p, vec2(STICKY_SIZE, STICKY_SIZE));
+                paint_sticky_paper(painter, r, self.cv.sticky_color, z, true);
+            }
+        }
+
         // Trazo en curso.
         if !self.cv.current.is_empty() {
             let (color, width) = self.ink_paint();
@@ -3613,6 +3844,8 @@ impl TwoNote {
                     {
                         let end = text.chars().count();
                         self.begin_edit(ctx, id, end);
+                    } else if self.page().elements.iter().any(|e| e.id == id && e.is_sticky()) {
+                        self.edit_sticky(ctx, id);
                     } else if self.page().elements.iter().any(|e| e.id == id && e.is_labelable()) {
                         // Enter sobre una figura seleccionada: escribir su etiqueta.
                         self.edit_label(ctx, id);
@@ -3908,6 +4141,9 @@ impl TwoNote {
         }
         if self.cv.tool == Tool::Spec || self.selected_spec().is_some() {
             self.spec_bar(ctx, view);
+        }
+        if self.cv.tool == Tool::Sticky || !self.selected_stickies().is_empty() {
+            self.sticky_bar(ctx, view);
         }
     }
 
