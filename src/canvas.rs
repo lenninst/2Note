@@ -2408,11 +2408,6 @@ impl TwoNote {
                             let (center, box_w) = label_anchor(e, s, ts, z);
                             let galley = ui.fonts_mut(|f| f.layout_job(label_job(&s.label, s, box_w, z)));
                             let pos = center - galley.rect.center().to_vec2();
-                            if s.kind.is_linear() {
-                                // En flechas y líneas el texto corta la línea sobre un fondo blanco.
-                                let bg = galley.rect.translate(pos.to_vec2()).expand2(vec2(6.0, 3.0) * z);
-                                painter.rect_filled(bg, 4.0 * z, Color32::WHITE);
-                            }
                             painter.galley(pos, galley, label_color(s));
                         }
                     }
@@ -3488,9 +3483,6 @@ impl TwoNote {
         // Centrado en vertical con el alto del fotograma anterior.
         let h = prev_h * z;
         let max_rect = Rect::from_center_size(center, vec2(wrap, h.max(TEXT_SIZE * z * 1.4)));
-        if s.kind.is_linear() {
-            ui.painter().rect_filled(max_rect.expand2(vec2(6.0, 3.0) * z), 4.0 * z, Color32::WHITE);
-        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
             ui.fonts_mut(|f| f.layout_job(label_job(buf.as_str(), &style, box_w, z)))
