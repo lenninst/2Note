@@ -3553,8 +3553,8 @@ impl TwoNote {
         let mut target = None;
         egui::Area::new(egui::Id::unique("zoom_controls"))
             .order(egui::Order::Foreground)
-            .fixed_pos(view.left_bottom() + vec2(14.0, -18.0))
-            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(zoom_controls_position(view, self.cv.palette_rect))
+            .pivot(egui::Align2::LEFT_TOP)
             .show(ctx, |ui| {
                 floating_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -4266,6 +4266,45 @@ fn floating_frame() -> egui::Frame {
         .inner_margin(Margin::symmetric(8, 6))
 }
 
+fn zoom_controls_position(view: Rect, palette: Rect) -> Pos2 {
+    let size = vec2(134.0, 40.0);
+    let max_x = (view.right() - size.x).max(view.left());
+    let max_y = (view.bottom() - size.y).max(view.top());
+    let left = (view.left() + 14.0).clamp(view.left(), max_x);
+    let right = (view.right() - 14.0 - size.x).clamp(view.left(), max_x);
+    let top = (view.top() + 14.0).clamp(view.top(), max_y);
+    let bottom = (view.bottom() - 18.0 - size.y).clamp(view.top(), max_y);
+    let candidates = [
+        Rect::from_min_size(pos2(left, bottom), size),
+        Rect::from_min_size(pos2(right, bottom), size),
+        Rect::from_min_size(pos2(left, top), size),
+        Rect::from_min_size(pos2(right, top), size),
+        Rect::from_min_size(pos2((view.center().x - size.x / 2.0).clamp(view.left(), max_x), top), size),
+    ];
+    let palette_guard = if palette.is_positive() {
+        palette.expand(10.0)
+    } else {
+        palette
+    };
+
+    candidates
+        .iter()
+        .find(|candidate| {
+            view.contains_rect(**candidate) && !palette_guard.intersects(**candidate)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .filter(|candidate| view.contains_rect(**candidate))
+                .max_by(|a, b| {
+                    a.center()
+                        .distance(palette_guard.center())
+                        .total_cmp(&b.center().distance(palette_guard.center()))
+                })
+        })
+        .map_or(pos2(left, top), |candidate| candidate.min)
+}
+
 fn divider(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(9.0, 26.0), Sense::hover());
     ui.painter()
@@ -4418,6 +4457,30 @@ mod tests {
         assert_eq!(next_zoom_step(1.1, false), 1.0);
         assert_eq!(next_zoom_step(ZOOM_MAX, true), ZOOM_MAX);
         assert_eq!(next_zoom_step(ZOOM_MIN, false), ZOOM_MIN);
+    }
+
+    #[test]
+    fn zoom_controls_use_free_lower_side() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let palette = Rect::from_min_size(pos2(300.0, 540.0), vec2(200.0, 42.0));
+        let position = zoom_controls_position(view, palette);
+        let controls = Rect::from_min_size(position, vec2(134.0, 40.0));
+
+        assert_eq!(position, pos2(14.0, 542.0));
+        assert!(view.contains_rect(controls));
+        assert!(!palette.expand(10.0).intersects(controls));
+    }
+
+    #[test]
+    fn zoom_controls_move_above_wide_palette_in_narrow_view() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 220.0));
+        let palette = Rect::from_min_size(pos2(12.0, 164.0), vec2(276.0, 40.0));
+        let position = zoom_controls_position(view, palette);
+        let controls = Rect::from_min_size(position, vec2(134.0, 40.0));
+
+        assert_eq!(position, pos2(14.0, 14.0));
+        assert!(view.contains_rect(controls));
+        assert!(!palette.expand(10.0).intersects(controls));
     }
 
     #[test]
