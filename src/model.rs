@@ -140,7 +140,8 @@ pub struct Shape {
     /// Ruta ortogonal recalculada para conectores enlazados (incluye los dos extremos).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route: Vec<[f32; 2]>,
-    /// Texto escrito dentro de una figura cerrada (doble clic). Va con la figura al moverla,
+    /// Texto de la figura (doble clic): dentro si es cerrada, a mitad del recorrido si es flecha o
+    /// línea. Va con la figura al moverla,
     /// redimensionarla, copiarla o borrarla.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
@@ -257,9 +258,9 @@ impl Element {
         matches!(self.body, Body::Sticky { .. })
     }
 
-    /// Figura cerrada que admite una etiqueta de texto dentro.
+    /// Figura con etiqueta de texto: dentro de las cerradas, a mitad del recorrido en flechas y líneas.
     pub fn is_labelable(&self) -> bool {
-        matches!(&self.body, Body::Shape(s) if !s.kind.is_linear())
+        matches!(&self.body, Body::Shape(_))
     }
 
     pub fn is_editable(&self) -> bool {

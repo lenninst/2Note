@@ -1046,7 +1046,9 @@ fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
         Body::Ink { points, width, .. } => ink_hit(points, *width, p, tol),
         Body::Shape(s) => {
             let near = rough::distance_to_outline(s, p) <= tol + s.style.width;
-            near || ((s.style.background.is_some() || !s.label.is_empty()) && !s.kind.is_linear() && rough::contains(s, p))
+            let on_line_label = s.kind.is_linear() && !s.label.is_empty() && rough::path_midpoint(s).distance(p) <= 18.0 + tol;
+            near || on_line_label
+                || ((s.style.background.is_some() || !s.label.is_empty()) && !s.kind.is_linear() && rough::contains(s, p))
         }
     }
 }
@@ -1104,6 +1106,20 @@ fn label_wrap(s: &Shape, box_w: f32, z: f32) -> f32 {
         _ => 1.0,
     };
     (box_w * k - 2.0 * LABEL_PAD * z).max(20.0 * z)
+}
+
+/// Ancho máximo del texto de una flecha o línea (a 100 %).
+const LINE_LABEL_WIDTH: f32 = 200.0;
+
+/// Centro (en pantalla) y ancho de caja de la etiqueta de una figura: el centro de la caja en
+/// figuras cerradas, y la mitad del recorrido en flechas y líneas.
+fn label_anchor(e: &Element, s: &Shape, ts: TSTransform, z: f32) -> (Pos2, f32) {
+    if s.kind.is_linear() {
+        (ts * rough::path_midpoint(s), (LINE_LABEL_WIDTH + 2.0 * LABEL_PAD) * z)
+    } else {
+        let r = ts * e.bbox(Vec2::ZERO);
+        (r.center(), r.width())
+    }
 }
 
 fn label_color(s: &Shape) -> Color32 {
@@ -2389,9 +2405,14 @@ impl TwoNote {
                     Body::Shape(s) => {
                         rough::paint_shape(&painter, s, ts);
                         if !s.label.is_empty() && Some(e.id) != editing {
-                            let r = ts * e.bbox(Vec2::ZERO);
-                            let galley = ui.fonts_mut(|f| f.layout_job(label_job(&s.label, s, r.width(), z)));
-                            let pos = r.center() - galley.rect.center().to_vec2();
+                            let (center, box_w) = label_anchor(e, s, ts, z);
+                            let galley = ui.fonts_mut(|f| f.layout_job(label_job(&s.label, s, box_w, z)));
+                            let pos = center - galley.rect.center().to_vec2();
+                            if s.kind.is_linear() {
+                                // En flechas y líneas el texto corta la línea sobre un fondo blanco.
+                                let bg = galley.rect.translate(pos.to_vec2()).expand2(vec2(6.0, 3.0) * z);
+                                painter.rect_filled(bg, 4.0 * z, Color32::WHITE);
+                            }
                             painter.galley(pos, galley, label_color(s));
                         }
                     }
@@ -2784,6 +2805,16 @@ impl TwoNote {
                 }
                 Some(id) if self.page().elements.iter().any(|e| e.id == id && e.is_sticky()) => {
                     self.edit_sticky(ctx, id)
+                }
+                // Doble clic sobre una flecha o línea: escribir su texto (va a mitad del recorrido).
+                Some(id)
+                    if self
+                        .page()
+                        .elements
+                        .iter()
+                        .any(|e| e.id == id && matches!(&e.body, Body::Shape(s) if s.kind.is_linear())) =>
+                {
+                    self.edit_label(ctx, id)
                 }
                 // Doble clic dentro de una figura cerrada: escribir su etiqueta.
                 _ if self.label_target(l).is_some() => {
@@ -3444,19 +3475,25 @@ impl TwoNote {
         let Some(e) = self.page_mut().get_mut(id) else {
             return;
         };
-        let r = ts * e.bbox(Vec2::ZERO);
+        let (center, box_w) = match &e.body {
+            Body::Shape(s) => label_anchor(e, s, ts, z),
+            _ => return,
+        };
         let Body::Shape(s) = &mut e.body else {
             return;
         };
-        let wrap = label_wrap(s, r.width(), z);
+        let wrap = label_wrap(s, box_w, z);
         let col = label_color(s);
         let style = s.clone();
         // Centrado en vertical con el alto del fotograma anterior.
         let h = prev_h * z;
-        let max_rect = Rect::from_center_size(r.center(), vec2(wrap, h.max(TEXT_SIZE * z * 1.4)));
+        let max_rect = Rect::from_center_size(center, vec2(wrap, h.max(TEXT_SIZE * z * 1.4)));
+        if s.kind.is_linear() {
+            ui.painter().rect_filled(max_rect.expand2(vec2(6.0, 3.0) * z), 4.0 * z, Color32::WHITE);
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-            ui.fonts_mut(|f| f.layout_job(label_job(buf.as_str(), &style, r.width(), z)))
+            ui.fonts_mut(|f| f.layout_job(label_job(buf.as_str(), &style, box_w, z)))
         };
         let out = egui::TextEdit::multiline(&mut s.label)
             .id(tid)

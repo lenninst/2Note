@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 /// Generador pseudoaleatorio determinista (xorshift) para que el trazo no «tiemble».
 struct Rng(u32);
@@ -373,6 +373,51 @@ fn stroke_path(out: &mut Vec<EShape>, pts: Vec<Pos2>, stroke: Stroke, dash: Dash
     }
 }
 
+/// Punta de flecha: vértice, esquinas de la base, dirección del último tramo y largo.
+pub struct ArrowHead {
+    pub tip: Pos2,
+    pub left: Pos2,
+    pub right: Pos2,
+    pub dir: Vec2,
+    pub len: f32,
+}
+
+/// Punta proporcional al grosor del trazo, alineada con el último tramo de `pts` y sin pasar
+/// de la mayor parte de ese tramo.
+pub fn arrow_head(pts: &[Pos2], width: f32) -> ArrowHead {
+    let (tip, prev) = (pts[pts.len() - 1], pts[pts.len() - 2]);
+    let dir = (tip - prev).normalized();
+    let len = (9.0 + width * 2.8).min(tip.distance(prev) * 0.7).max(3.0);
+    let half = len * 0.55;
+    let perp = vec2(-dir.y, dir.x);
+    let base = tip - dir * len;
+    ArrowHead { tip, left: base + perp * half, right: base - perp * half, dir, len }
+}
+
+/// Recorrido de una línea o flecha: su ruta (conectores) o el segmento de `a` a `b`.
+pub fn path_points(s: &Shape) -> Vec<Pos2> {
+    if s.route.len() >= 2 {
+        s.route.iter().map(|p| pos2(p[0], p[1])).collect()
+    } else {
+        vec![pos2(s.a[0], s.a[1]), pos2(s.b[0], s.b[1])]
+    }
+}
+
+/// Punto a mitad del recorrido (por longitud), donde va el texto de una flecha.
+pub fn path_midpoint(s: &Shape) -> Pos2 {
+    let pts = path_points(s);
+    let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total / 2.0;
+    for w in pts.windows(2) {
+        let d = w[0].distance(w[1]);
+        if left <= d && d > 0.0 {
+            return w[0] + (w[1] - w[0]) * (left / d);
+        }
+        left -= d;
+    }
+    pts[pts.len() - 1]
+}
+
 /// Radio de las esquinas de los conectores en ángulo recto.
 const CORNER_RADIUS: f32 = 12.0;
 
@@ -459,19 +504,30 @@ fn shape_outline(s: &Shape) -> Vec<EShape> {
         }
     }
 
+    // Líneas y flechas: recorrido (ruta de conector o segmento) y, en flechas, la punta. La
+    // línea se acorta para terminar bajo la punta y no asomar por delante.
+    let line_pts = path_points(s);
+    let head = (s.kind == ShapeKind::Arrow && a.distance(b) > 1.0).then(|| arrow_head(&line_pts, st.width));
+
     // Contorno.
     let mut paths: Vec<Vec<Pos2>> = Vec::new();
-    if s.kind.is_linear() && s.route.len() >= 2 {
-        let pts: Vec<Pos2> = s.route.iter().map(|p| pos2(p[0], p[1])).collect();
-        paths.push(rounded_path(&pts, CORNER_RADIUS));
+    if s.kind.is_linear() {
+        let mut pts = line_pts.clone();
+        if let (Some(h), Some(last)) = (&head, pts.last_mut()) {
+            *last = h.tip - h.dir * h.len * 0.6;
+        }
+        if s.route.len() >= 2 {
+            paths.push(rounded_path(&pts, CORNER_RADIUS));
+        } else if roughness == 0.0 {
+            paths.push(pts);
+        } else {
+            paths.extend(rough_segment(&mut rng, pts[0], pts[pts.len() - 1], roughness));
+        }
     } else if roughness == 0.0 {
-        match &poly {
-            Some(poly) => {
-                let mut closed = poly.clone();
-                closed.push(poly[0]);
-                paths.push(closed);
-            }
-            None => paths.push(vec![a, b]),
+        if let Some(poly) = &poly {
+            let mut closed = poly.clone();
+            closed.push(poly[0]);
+            paths.push(closed);
         }
     } else {
         match s.kind {
@@ -487,10 +543,8 @@ fn shape_outline(s: &Shape) -> Vec<EShape> {
                 ));
             }
             _ => {
-                let pts = poly.clone().unwrap_or_else(|| vec![a, b]);
-                let n = if poly.is_some() { pts.len() } else { 1 };
-                if poly.is_some() {
-                    for i in 0..n {
+                if let Some(pts) = &poly {
+                    for i in 0..pts.len() {
                         let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
                         paths.extend(rough_segment(&mut rng, p, q, roughness));
                     }
@@ -502,29 +556,19 @@ fn shape_outline(s: &Shape) -> Vec<EShape> {
         stroke_path(&mut out, path, stroke, st.dash);
     }
 
-    // Punta de flecha.
-    if s.kind == ShapeKind::Arrow && a.distance(b) > 1.0 {
-        let route = if s.route.len() >= 2 {
-            s.route.iter().map(|p| pos2(p[0], p[1])).collect::<Vec<_>>()
-        } else {
-            vec![a, b]
-        };
-        let dir = (route[route.len() - 1] - route[route.len() - 2]).normalized();
-        let last_run = route[route.len() - 1].distance(route[route.len() - 2]);
-        let len = ((a.distance(b) * 0.3).min(22.0) + st.width * 1.5).min(last_run * 0.8);
-        for side in [-1.0_f32, 1.0] {
-            let ang = side * 25.0_f32.to_radians() + PI;
-            let (sn, cs) = ang.sin_cos();
-            let back = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
-            let tip = b + back * len;
+    // Punta de flecha: triángulo relleno del color del trazo (con un temblor leve si es a mano).
+    if let Some(h) = head {
+        let jitter = |rng: &mut Rng, p: Pos2| {
             if roughness > 0.0 {
-                for path in rough_segment(&mut rng, b, tip, roughness * 0.5) {
-                    out.push(EShape::line(path, stroke));
-                }
+                let k = roughness * 0.8;
+                p + vec2(rng.signed() * k, rng.signed() * k)
             } else {
-                out.push(EShape::line(vec![b, tip], stroke));
+                p
             }
-        }
+        };
+        let pts = vec![jitter(&mut rng, h.tip), jitter(&mut rng, h.left), jitter(&mut rng, h.right)];
+        let edge = Stroke::new((st.width * 0.5).max(0.8), stroke_col);
+        out.push(EShape::convex_polygon(pts, stroke_col, edge));
     }
     out
 }
@@ -574,6 +618,44 @@ pub fn contains(s: &Shape, p: Pos2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arrow(rough: u8, route: Vec<[f32; 2]>) -> Shape {
+        Shape {
+            kind: ShapeKind::Arrow,
+            a: [0.0, 0.0],
+            b: [100.0, 0.0],
+            style: crate::model::Style { rough, ..Default::default() },
+            seed: 3,
+            bind_a: None,
+            bind_b: None,
+            route,
+            label: String::new(),
+        }
+    }
+
+    #[test]
+    fn arrow_head_points_along_last_segment() {
+        let h = arrow_head(&[pos2(0.0, 0.0), pos2(0.0, 50.0), pos2(80.0, 50.0)], 2.0);
+        assert_eq!(h.tip, pos2(80.0, 50.0));
+        assert!((h.dir - vec2(1.0, 0.0)).length() < 1e-4);
+        // Base perpendicular al tramo, detrás de la punta y simétrica.
+        assert!(h.left.x < h.tip.x && (h.left.x - h.right.x).abs() < 1e-4);
+        assert!((h.left.y - 50.0 + (h.right.y - 50.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn midpoint_follows_route_length() {
+        let s = arrow(0, vec![[0.0, 0.0], [0.0, 100.0], [100.0, 100.0]]);
+        assert_eq!(path_midpoint(&s), pos2(0.0, 100.0));
+        assert_eq!(path_midpoint(&arrow(0, Vec::new())), pos2(50.0, 0.0));
+    }
+
+    #[test]
+    fn loose_hand_drawn_arrow_draws_its_line() {
+        // Antes, una flecha suelta con estilo «a mano» solo pintaba la punta.
+        let shapes = shape_outline(&arrow(1, Vec::new()));
+        assert!(shapes.len() >= 2, "{} formas", shapes.len());
+    }
 
     #[test]
     fn rounded_path_keeps_ends_and_softens_corner() {
