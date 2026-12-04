@@ -787,6 +787,101 @@ fn append_spec_inline(
     }
 }
 
+/// Alto de la barra de estado del spec (a 100 %).
+const SPEC_STATUS_H: f32 = 22.0;
+
+/// Modo que muestra la barra de estado y su color (Catppuccin Latte).
+fn spec_mode(vim: bool, insert: bool) -> (&'static str, Color32) {
+    match (vim, insert) {
+        (true, true) => ("INSERT", Color32::from_rgb(0x40, 0xa0, 0x2b)),
+        (true, false) => ("NORMAL", Color32::from_rgb(0x1e, 0x66, 0xf5)),
+        (false, _) => ("MARKDOWN", Color32::from_rgb(0x88, 0x39, 0xef)),
+    }
+}
+
+/// Posición del cursor como en lualine: `línea:columna` (desde 1).
+fn spec_position(text: &str, cursor: usize) -> String {
+    let before: String = text.chars().take(cursor).collect();
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    format!("{line}:{col}")
+}
+
+/// Barra de estado al estilo lualine: modo en un bloque de color con punta, título y posición.
+fn paint_statusline(p: &egui::Painter, bar: Rect, mode: &str, mode_color: Color32, title: &str, position: &str, z: f32) {
+    let h = bar.height();
+    let radius = h / 2.0;
+    let surface = Color32::from_rgb(0xe6, 0xe9, 0xef); // Latte Surface0 aclarado
+    let text = Color32::from_rgb(0x4c, 0x4f, 0x69); // Latte Text
+    p.rect_filled(bar, radius, surface);
+
+    // Bloque del modo, con punta hacia la derecha (separador «powerline»).
+    let mode_font = font(10.5 * z, W::Semibold);
+    let mode_w = p.layout_no_wrap(mode.to_owned(), mode_font.clone(), Color32::WHITE).size().x + 22.0 * z;
+    let block = Rect::from_min_size(bar.min, vec2(mode_w, h));
+    p.rect_filled(block, egui::CornerRadius { nw: radius as u8, sw: radius as u8, ne: 0, se: 0 }, mode_color);
+    let tip = h * 0.45;
+    p.add(egui::Shape::convex_polygon(
+        vec![block.right_top(), pos2(block.right() + tip, block.center().y), block.right_bottom()],
+        mode_color,
+        egui::Stroke::NONE,
+    ));
+    p.text(block.center(), egui::Align2::CENTER_CENTER, mode, mode_font, Color32::WHITE);
+
+    // Título en el centro-izquierda y posición a la derecha, también con su bloque.
+    let small = font(10.5 * z, W::Medium);
+    let pos_w = p.layout_no_wrap(position.to_owned(), small.clone(), Color32::WHITE).size().x + 20.0 * z;
+    let pos_block = Rect::from_min_max(pos2(bar.right() - pos_w, bar.top()), bar.max);
+    let title_x = block.right() + tip + 10.0 * z;
+    let title_clip = Rect::from_min_max(pos2(title_x, bar.top()), pos2(pos_block.left() - tip - 6.0 * z, bar.bottom()));
+    let name = if title.trim().is_empty() { "sin título" } else { title };
+    p.with_clip_rect(title_clip.intersect(p.clip_rect())).text(
+        pos2(title_x, bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("{name}  ·  md"),
+        small.clone(),
+        text,
+    );
+    let pos_color = mode_color.gamma_multiply(0.85);
+    p.rect_filled(pos_block, egui::CornerRadius { nw: 0, sw: 0, ne: radius as u8, se: radius as u8 }, pos_color);
+    p.add(egui::Shape::convex_polygon(
+        vec![pos_block.left_top(), pos_block.left_bottom(), pos2(pos_block.left() - tip, pos_block.center().y)],
+        pos_color,
+        egui::Stroke::NONE,
+    ));
+    p.text(pos_block.center(), egui::Align2::CENTER_CENTER, position, small, Color32::WHITE);
+}
+
+/// Botón «Guardar» en forma de píldora, con una marca de verificación dibujada (sin disquete).
+fn save_button(ui: &mut egui::Ui) -> Response {
+    let label = "Guardar";
+    let f = font(12.5, W::Semibold);
+    let text_w = ui.painter().layout_no_wrap(label.to_owned(), f.clone(), Color32::WHITE).size().x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 46.0, 28.0), Sense::click());
+    let hot = resp.hovered();
+    let base = Color32::from_rgb(0x1e, 0x66, 0xf5);
+    let fill = if resp.is_pointer_button_down_on() {
+        base.gamma_multiply(0.8)
+    } else if hot {
+        Color32::from_rgb(0x34, 0x78, 0xff)
+    } else {
+        base
+    };
+    let p = ui.painter();
+    if hot {
+        p.rect_filled(rect.translate(vec2(0.0, 2.0)), 14.0, base.gamma_multiply(0.25));
+    }
+    p.rect_filled(rect, 14.0, fill);
+    // Marca de verificación dentro de un círculo claro.
+    let c = pos2(rect.left() + 16.0, rect.center().y);
+    p.circle_filled(c, 7.5, Color32::from_white_alpha(60));
+    let st = egui::Stroke::new(1.8, Color32::WHITE);
+    p.add(egui::Shape::line(vec![c + vec2(-3.4, 0.2), c + vec2(-1.0, 2.6), c + vec2(3.6, -2.4)], st));
+    p.text(pos2(rect.left() + 29.0, rect.center().y), egui::Align2::LEFT_CENTER, label, f, Color32::WHITE);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Guardar y cerrar — Ctrl+S guarda sin cerrar")
+}
+
 fn spec_source_id(id: u64) -> egui::Id {
     egui::Id::unique(("spec_markdown_source", id))
 }
@@ -1984,7 +2079,7 @@ impl TwoNote {
                         size,
                         title,
                         markdown,
-                        ..
+                        vim_mode,
                     } => {
                         // Como una figura: medidas en coordenadas de página, todo escala con el zoom.
                         let r = ts * Rect::from_min_size(pos2(pos[0], pos[1]), vec2(size[0], size[1]));
@@ -2012,10 +2107,20 @@ impl TwoNote {
                             scale_job(&mut job, z);
                             job.wrap.max_width *= z;
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
-                            let doc_clip = Rect::from_min_max(r.min + vec2(18.0, 66.0) * z, r.max - vec2(12.0, 12.0) * z);
+                            let doc_clip = Rect::from_min_max(
+                                r.min + vec2(18.0, 66.0) * z,
+                                r.max - vec2(12.0, SPEC_STATUS_H + 16.0) * z,
+                            );
                             painter
                                 .with_clip_rect(doc_clip.intersect(painter.clip_rect()))
                                 .galley(r.min + vec2(22.0, 74.0) * z, galley, LABEL);
+                            let bar = Rect::from_min_max(
+                                pos2(r.left() + 12.0 * z, r.bottom() - (SPEC_STATUS_H + 10.0) * z),
+                                pos2(r.right() - 12.0 * z, r.bottom() - 10.0 * z),
+                            );
+                            let (mode, mode_color) = spec_mode(*vim_mode, false);
+                            let lines = markdown.split('\n').count();
+                            paint_statusline(&painter, bar, mode, mode_color, title, &format!("{lines} líneas"), z);
                         }
                     }
                     Body::Ink {
@@ -2078,6 +2183,8 @@ impl TwoNote {
             markdown.clone(),
             *vim_mode,
         );
+        // Antes que vim: en modo NORMAL vim se queda con todas las teclas.
+        let save_shortcut = ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
         let vim_text_changed = self.handle_spec_vim(ctx, id, &mut markdown, vim_mode);
         let (mut close, mut title_changed, mut source_changed, mut settings_changed) =
             (false, false, false, false);
@@ -2085,7 +2192,15 @@ impl TwoNote {
         // El texto del editor escala con el zoom igual que el documento; los controles
         // (Cerrar, Ajustes) mantienen su tamaño de interfaz.
         let width = (screen_size.x - 36.0 * z).max(120.0);
-        let height = (screen_size.y - 145.0 * z).max(60.0);
+        // Se reserva sitio abajo para la barra de estado.
+        let height = (screen_size.y - 145.0 * z - SPEC_STATUS_H * z).max(60.0);
+        let (mode, mode_color) = spec_mode(vim_mode, self.cv.spec_vim_insert);
+        let cursor = spec_cursor(ctx, spec_source_id(id));
+        let mut save = false;
+        // Sin modo vim, Esc no hace nada (no cierra ni quita el foco): el editor se cierra con Guardar.
+        if !vim_mode && ctx.memory(|m| m.has_focus(spec_source_id(id))) {
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        }
         let source_id = spec_source_id(id);
         egui::Area::new(egui::Id::unique(("spec_editor", id)))
             .order(egui::Order::Foreground)
@@ -2113,7 +2228,7 @@ impl TwoNote {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui.button("Cerrar").clicked();
+                        close = save_button(ui).clicked();
                     });
                 });
                 ui.collapsing("Ajustes", |ui| {
@@ -2151,7 +2266,13 @@ impl TwoNote {
                     response.request_focus();
                     focus = false;
                 }
+                // Barra de estado al estilo lualine.
+                let (bar, _) = ui.allocate_exact_size(vec2(width, SPEC_STATUS_H * z), Sense::hover());
+                paint_statusline(ui.painter(), bar, mode, mode_color, &title, &spec_position(&markdown, cursor), z);
             });
+        if save_shortcut {
+            save = true;
+        }
         self.cv.spec_focus_pending = focus;
         if settings_changed {
             self.cv.spec_vim_insert = false;
@@ -2179,7 +2300,12 @@ impl TwoNote {
                 self.dirty = true;
             }
         }
-        if close || (!vim_mode && ctx.input(|i| i.key_pressed(Key::Escape))) {
+        if close || save {
+            // Guardar escribe la biblioteca en disco; el botón además cierra la edición.
+            self.dirty = true;
+            self.save();
+        }
+        if close {
             self.cv.editing_spec = None;
             self.cv.spec_edit_checkpointed = false;
             self.cv.spec_focus_pending = false;
@@ -4857,6 +4983,15 @@ mod tests {
                 assert!(!r.shrink(1.0).contains(mid), "{route:?}");
             }
         }
+    }
+
+    #[test]
+    fn spec_statusline_position() {
+        assert_eq!(spec_position("hola\nmundo", 0), "1:1");
+        assert_eq!(spec_position("hola\nmundo", 7), "2:3");
+        assert_eq!(spec_mode(true, true).0, "INSERT");
+        assert_eq!(spec_mode(true, false).0, "NORMAL");
+        assert_eq!(spec_mode(false, true).0, "MARKDOWN");
     }
 
     #[test]
