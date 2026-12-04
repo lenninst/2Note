@@ -839,11 +839,11 @@ fn ink_hit(points: &[[f32; 2]], width: f32, p: Pos2, tol: f32) -> bool {
     }
 }
 
-fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
+fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32, zoom: f32) -> bool {
     match &e.body {
         Body::Section { .. } => e.bbox(h).contains(p),
         Body::Text { .. } | Body::Image { .. } | Body::Artistic { .. } | Body::Spec { .. } => {
-            e.bbox(h).expand(2.0).contains(p)
+            element_bbox_at_zoom(e, h, zoom).expand(2.0).contains(p)
         }
         Body::Ink { points, width, .. } => ink_hit(points, *width, p, tol),
         Body::Shape(s) => {
@@ -854,7 +854,7 @@ fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
 }
 
 /// Asas de redimensionado; `pad` separa las asas de la caja (en unidades de página).
-fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
+fn handles(e: &Element, h: Vec2, pad: f32, zoom: f32) -> Vec<(Handle, Pos2)> {
     match &e.body {
         Body::Shape(s) if s.kind.is_linear() => {
             vec![
@@ -863,7 +863,7 @@ fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
             ]
         }
         _ => {
-            let r = e.bbox(h).expand(pad);
+            let r = element_bbox_at_zoom(e, h, zoom).expand(pad);
             let c = r.center();
             let all = [
                 (Handle::Nw, r.left_top()),
@@ -1185,6 +1185,29 @@ fn paint_text(
     PaintedText { galley, map: composed.map, boxes, links }
 }
 
+fn element_bbox_at_zoom(e: &Element, measured: Vec2, zoom: f32) -> Rect {
+    match &e.body {
+        Body::Spec { pos, size, .. } => Rect::from_min_size(
+            pos2(pos[0], pos[1]),
+            vec2(size[0], size[1]) / zoom,
+        ),
+        _ => e.bbox(measured),
+    }
+}
+
+fn spec_screen_rect(ts: TSTransform, pos: Pos2, size: Vec2) -> Rect {
+    Rect::from_min_size(ts * pos, size)
+}
+
+fn map_box_at_zoom(e: &mut Element, from: Rect, to: Rect, zoom: f32) {
+    if let Body::Spec { pos, size, .. } = &mut e.body {
+        *pos = [to.min.x, to.min.y];
+        *size = [(to.width() * zoom).max(280.0), (to.height() * zoom).max(220.0)];
+    } else {
+        e.map_box(from, to);
+    }
+}
+
 struct PaintedText {
     galley: Arc<egui::Galley>,
     map: Vec<usize>,
@@ -1341,11 +1364,11 @@ impl TwoNote {
             .iter()
             .rev()
             .filter(|e| !matches!(e.body, Body::Section { .. }))
-            .find(|e| element_hit(e, self.cv.th(e.id), p, 6.0 / self.cv.zoom))
+            .find(|e| element_hit(e, self.cv.th(e.id), p, 6.0 / self.cv.zoom, self.cv.zoom))
             .or_else(|| {
                 self.page().elements.iter().rev().find(|e| {
                     matches!(e.body, Body::Section { .. })
-                        && element_hit(e, self.cv.th(e.id), p, 0.0)
+                        && element_hit(e, self.cv.th(e.id), p, 0.0, self.cv.zoom)
                 })
             })
             .map(|e| e.id)
@@ -1356,7 +1379,7 @@ impl TwoNote {
             .elements
             .iter()
             .filter(|e| self.cv.selection.contains(&e.id))
-            .map(|e| e.bbox(self.cv.th(e.id)))
+            .map(|e| element_bbox_at_zoom(e, self.cv.th(e.id), self.cv.zoom))
             .reduce(|a, b| a.union(b))
     }
 
@@ -1380,7 +1403,7 @@ impl TwoNote {
         };
         let e = self.page().elements.iter().find(|e| e.id == id)?;
         let z = self.cv.zoom;
-        handles(e, self.cv.th(id), 5.0 / z)
+        handles(e, self.cv.th(id), 5.0 / z, z)
             .into_iter()
             .find(|(_, hp)| hp.distance(p) <= 7.0 / z)
             .map(|(h, _)| (h, e.clone()))
@@ -1822,7 +1845,7 @@ impl TwoNote {
         // Tamaño del lienzo: al menos la vista, y siempre con margen tras el contenido.
         let mut extent = Vec2::ZERO;
         for e in &self.page().elements {
-            extent = extent.max(e.bbox(self.cv.th(e.id)).max.to_vec2());
+            extent = extent.max(element_bbox_at_zoom(e, self.cv.th(e.id), self.cv.zoom).max.to_vec2());
         }
         // Con zoom, la hoja es al menos tan grande como la vista ampliada (para poder acercar en
         // cualquier punto de lo visible).
@@ -1986,45 +2009,44 @@ impl TwoNote {
                         markdown,
                         ..
                     } => {
-                        let r =
-                            ts * Rect::from_min_size(pos2(pos[0], pos[1]), vec2(size[0], size[1]));
+                        let r = spec_screen_rect(ts, pos2(pos[0], pos[1]), vec2(size[0], size[1]));
                         painter.rect_filled(
-                            r.translate(vec2(0.0, 5.0 * z)),
-                            12.0 * z,
+                            r.translate(vec2(0.0, 5.0)),
+                            12.0,
                             Color32::from_black_alpha(18),
                         );
-                        painter.rect_filled(r, 12.0 * z, Color32::WHITE);
+                        painter.rect_filled(r, 12.0, Color32::WHITE);
                         painter.rect_stroke(
                             r,
-                            12.0 * z,
+                            12.0,
                             egui::Stroke::new(1.0, SEPARATOR),
                             egui::StrokeKind::Inside,
                         );
                         let title_rect = Rect::from_min_size(
-                            r.min + vec2(22.0 * z, 16.0 * z),
-                            vec2(r.width() - 44.0 * z, 32.0 * z),
+                            r.min + vec2(22.0, 16.0),
+                            vec2(r.width() - 44.0, 32.0),
                         );
                         painter.text(
                             title_rect.left_top(),
                             egui::Align2::LEFT_TOP,
                             title,
-                            font(20.0 * z, W::Semibold),
+                            font(20.0, W::Semibold),
                             LABEL,
                         );
                         painter.hline(
-                            (r.left() + 20.0 * z)..=(r.right() - 20.0 * z),
-                            r.top() + 58.0 * z,
+                            (r.left() + 20.0)..=(r.right() - 20.0),
+                            r.top() + 58.0,
                             egui::Stroke::new(1.0, SEPARATOR),
                         );
                         if cv.editing_spec != Some(e.id) {
-                            let job = spec_job(markdown, (r.width() - 44.0 * z).max(80.0));
+                            let job = spec_job(markdown, (r.width() - 44.0).max(80.0));
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
                             let doc_clip = Rect::from_min_max(
-                                r.min + vec2(18.0 * z, 66.0 * z),
-                                r.max - vec2(12.0 * z, 12.0 * z),
+                                r.min + vec2(18.0, 66.0),
+                                r.max - vec2(12.0, 12.0),
                             );
                             painter.with_clip_rect(doc_clip).galley(
-                                r.min + vec2(22.0 * z, 74.0 * z),
+                                r.min + vec2(22.0, 74.0),
                                 galley,
                                 LABEL,
                             );
@@ -2084,7 +2106,7 @@ impl TwoNote {
         };
         let (at, screen_size, mut title, mut markdown, mut vim_mode) = (
             self.cv.ts() * pos2(pos[0], pos[1]),
-            vec2(size[0] * self.cv.zoom, size[1] * self.cv.zoom),
+            vec2(size[0], size[1]),
             title.clone(),
             markdown.clone(),
             *vim_mode,
@@ -2098,7 +2120,7 @@ impl TwoNote {
         let source_id = spec_source_id(id);
         egui::Area::new(egui::Id::unique(("spec_editor", id)))
             .order(egui::Order::Foreground)
-            .fixed_pos(at + vec2(18.0 * self.cv.zoom, 10.0 * self.cv.zoom))
+            .fixed_pos(at + vec2(18.0, 10.0))
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
@@ -2415,7 +2437,7 @@ impl TwoNote {
             Tool::Select => {
                 if let Some((handle, orig)) = self.handle_at(l) {
                     self.checkpoint();
-                    let start_box = orig.bbox(self.cv.th(orig.id));
+                    let start_box = element_bbox_at_zoom(&orig, self.cv.th(orig.id), self.cv.zoom);
                     self.cv.drag = Drag::Resize {
                         handle,
                         start_box,
@@ -2626,7 +2648,7 @@ impl TwoNote {
                         let keep =
                             shift || matches!(e.body, Body::Image { .. } | Body::Artistic { .. });
                         let to = resize_box(start_box, handle, l, keep);
-                        e.map_box(start_box, to);
+                        map_box_at_zoom(&mut e, start_box, to, self.cv.zoom);
                     }
                 }
                 if let Some(slot) = self.page_mut().get_mut(orig.id) {
@@ -2646,7 +2668,9 @@ impl TwoNote {
                 let r = Rect::from_two_pos(start, l);
                 let mut sel = base.clone();
                 for e in &self.page().elements {
-                    if r.contains_rect(e.bbox(self.cv.th(e.id))) && !sel.contains(&e.id) {
+                    if r.contains_rect(element_bbox_at_zoom(e, self.cv.th(e.id), self.cv.zoom))
+                        && !sel.contains(&e.id)
+                    {
                         sel.push(e.id);
                     }
                 }
@@ -3170,7 +3194,7 @@ impl TwoNote {
             .cloned()
             .collect();
         for e in &selected {
-            let r = (ts * e.bbox(self.cv.th(e.id))).expand(5.0);
+            let r = (ts * element_bbox_at_zoom(e, self.cv.th(e.id), z)).expand(5.0);
             if !matches!(&e.body, Body::Shape(s) if s.kind.is_linear()) {
                 dashed(r, ACCENT);
             }
@@ -3182,7 +3206,7 @@ impl TwoNote {
         }
         if let [e] = &selected[..] {
             if self.cv.idle() || matches!(self.cv.drag, Drag::Resize { .. }) {
-                for (h, p) in handles(e, self.cv.th(e.id), 5.0 / z) {
+                for (h, p) in handles(e, self.cv.th(e.id), 5.0 / z, z) {
                     let c = ts * p;
                     if matches!(h, Handle::Start | Handle::End) {
                         painter.circle_filled(c, 5.0, Color32::WHITE);
@@ -3570,7 +3594,7 @@ impl TwoNote {
     fn paste_offset(&self, ctx: &egui::Context, copies: &[Element]) -> Vec2 {
         let bbox = copies
             .iter()
-            .map(|e| e.bbox(self.cv.th(e.id)))
+            .map(|e| element_bbox_at_zoom(e, self.cv.th(e.id), self.cv.zoom))
             .reduce(|a, b| a.union(b));
         match (self.pointer_on_page(ctx), bbox) {
             (Some(p), Some(b)) => p - b.center(),
@@ -4111,7 +4135,8 @@ impl TwoNote {
         let (pos, pivot) = if above {
             (pos2(r.left(), r.top() - 10.0), egui::Align2::LEFT_BOTTOM)
         } else {
-            (pos2(r.left(), r.bottom() + 10.0), egui::Align2::LEFT_TOP)
+            // Debajo deja sitio para el botón de nodo hermano.
+            (pos2(r.left(), r.bottom() + 46.0), egui::Align2::LEFT_TOP)
         };
         let pos = pos2(pos.x.clamp(view.left() + 8.0, (view.right() - 460.0).max(view.left() + 8.0)), pos.y);
 
@@ -4216,17 +4241,7 @@ impl TwoNote {
                             }
                         }
                         divider(ui);
-                        let node_btn = option_button(ui, false, "Crear nodo conectado (mapa conceptual)", |p, r, col| {
-                            let st = egui::Stroke::new(1.4, col);
-                            let a = Rect::from_center_size(r.center() + vec2(-7.0, 0.0), vec2(8.0, 7.0));
-                            let b1 = Rect::from_center_size(r.center() + vec2(8.0, -6.0), vec2(7.0, 6.0));
-                            let b2 = Rect::from_center_size(r.center() + vec2(8.0, 6.0), vec2(7.0, 6.0));
-                            for bx in [a, b1, b2] {
-                                p.rect_stroke(bx, 1.5, st, egui::StrokeKind::Middle);
-                            }
-                            p.line_segment([a.right_center(), b1.left_center()], st);
-                            p.line_segment([a.right_center(), b2.left_center()], st);
-                        });
+                        let node_btn = option_button(ui, false, "Añadir nodo hijo (mapa conceptual)", paint_add_child);
                         if node_btn.clicked() {
                             node = true;
                         }
@@ -4264,9 +4279,64 @@ impl TwoNote {
         if let Some(f) = fmt {
             self.text_dock_format(ctx, id, use_cursor, f);
         }
+        // Botón redondo bajo el cuadro: añadir un nodo hermano (mismo padre, debajo).
+        let sibling = egui::Area::new(egui::Id::unique("mind_sibling"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(r.center_bottom() + vec2(0.0, 8.0))
+            .pivot(egui::Align2::CENTER_TOP)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                let c = rect.center();
+                let hot = resp.hovered();
+                ui.painter().circle_filled(c, 11.0, if hot { ACCENT } else { Color32::WHITE });
+                ui.painter().circle_stroke(c, 11.0, egui::Stroke::new(1.3, if hot { ACCENT } else { SEPARATOR }));
+                let col = if hot { Color32::WHITE } else { ACCENT };
+                let st = egui::Stroke::new(1.8, col);
+                ui.painter().line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], st);
+                ui.painter().line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], st);
+                resp.on_hover_text("Añadir nodo hermano").on_hover_cursor(CursorIcon::PointingHand).clicked()
+            })
+            .inner;
+
         if node {
             self.add_mind_node(ctx, id);
+        } else if sibling {
+            self.add_mind_sibling(ctx, id);
         }
+    }
+
+    /// Nodo padre de `id` en un mapa conceptual: el elemento del que sale el conector que llega a él.
+    fn mind_parent(&self, id: u64) -> Option<u64> {
+        self.page().elements.iter().find_map(|e| match &e.body {
+            Body::Shape(s) if s.kind.is_linear() && s.bind_b == Some(id) => s.bind_a,
+            _ => None,
+        })
+    }
+
+    /// Añade un hermano de `id`: un hijo más de su padre (debajo del último). Si `id` no tiene
+    /// padre, crea un cuadro suelto justo debajo, alineado a la izquierda.
+    fn add_mind_sibling(&mut self, ctx: &egui::Context, id: u64) {
+        if let Some(parent) = self.mind_parent(id) {
+            self.add_mind_node(ctx, parent);
+            return;
+        }
+        let Some(e) = self.page().elements.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let r = e.bbox(self.cv.th(id));
+        let (width, color) = match &e.body {
+            Body::Text { width, color, .. } => (*width, *color),
+            _ => (MIND_NODE_WIDTH, None),
+        };
+        self.checkpoint();
+        let node = self.new_id();
+        self.page_mut().elements.push(Element {
+            id: node,
+            body: Body::Text { pos: [r.left(), r.bottom() + MIND_GAP_Y], width, text: String::new(), color },
+        });
+        self.cv.undo.pop(); // `begin_edit` vuelve a guardar; el punto de deshacer es antes de crear.
+        self.begin_edit(ctx, node, 0);
+        self.dirty = true;
     }
 
     pub fn properties_panel(&mut self, ctx: &egui::Context, view: Rect) {
@@ -4731,6 +4801,20 @@ fn swatch(ui: &mut egui::Ui, color: Option<Color32>, selected: bool) -> Response
     resp
 }
 
+/// Icono «añadir hijo» de mapa conceptual: un nodo, una rama y un nodo nuevo con «+».
+fn paint_add_child(p: &egui::Painter, r: Rect, col: Color32) {
+    let st = egui::Stroke::new(1.4, col);
+    let parent = Rect::from_center_size(r.center() + vec2(-8.0, 0.0), vec2(8.0, 8.0));
+    let child = Rect::from_center_size(r.center() + vec2(7.0, 0.0), vec2(10.0, 10.0));
+    p.rect_stroke(parent, 2.0, st, egui::StrokeKind::Middle);
+    p.rect_filled(child, 2.5, col);
+    p.line_segment([parent.right_center(), child.left_center()], st);
+    let w = egui::Stroke::new(1.4, Color32::WHITE);
+    let c = child.center();
+    p.line_segment([c - vec2(3.0, 0.0), c + vec2(3.0, 0.0)], w);
+    p.line_segment([c - vec2(0.0, 3.0), c + vec2(0.0, 3.0)], w);
+}
+
 /// Muestra de color redonda de la barra de tinta. Con `soft` se ve como un resaltador.
 fn color_dot(ui: &mut egui::Ui, color: Color32, selected: bool, soft: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 30.0), Sense::click());
@@ -4809,6 +4893,31 @@ mod tests {
         assert_eq!(next_zoom_step(1.1, false), 1.0);
         assert_eq!(next_zoom_step(ZOOM_MAX, true), ZOOM_MAX);
         assert_eq!(next_zoom_step(ZOOM_MIN, false), ZOOM_MIN);
+    }
+
+    #[test]
+    fn spec_card_keeps_its_screen_size_when_zoom_changes() {
+        let pos = pos2(20.0, 30.0);
+        let size = vec2(520.0, 620.0);
+        let at_100 = spec_screen_rect(TSTransform::new(Vec2::ZERO, 1.0), pos, size);
+        let at_200 = spec_screen_rect(TSTransform::new(Vec2::ZERO, 2.0), pos, size);
+        let element = Element {
+            id: 1,
+            body: Body::Spec {
+                pos: [pos.x, pos.y],
+                size: [size.x, size.y],
+                title: String::new(),
+                markdown: String::new(),
+                vim_mode: false,
+            },
+        };
+        let selected_at_200 = TSTransform::new(Vec2::ZERO, 2.0)
+            * element_bbox_at_zoom(&element, Vec2::ZERO, 2.0);
+
+        assert_eq!(at_100.size(), size);
+        assert_eq!(at_200.size(), size);
+        assert_eq!(at_200.min, pos2(40.0, 60.0));
+        assert_eq!(selected_at_200.size(), size);
     }
 
     #[test]
