@@ -842,7 +842,7 @@ fn element_hit(e: &Element, h: Vec2, p: Pos2, tol: f32) -> bool {
         Body::Ink { points, width, .. } => ink_hit(points, *width, p, tol),
         Body::Shape(s) => {
             let near = rough::distance_to_outline(s, p) <= tol + s.style.width;
-            near || (s.style.background.is_some() && !s.kind.is_linear() && rough::contains(s, p))
+            near || ((s.style.background.is_some() || !s.label.is_empty()) && !s.kind.is_linear() && rough::contains(s, p))
         }
     }
 }
@@ -880,6 +880,37 @@ fn handles(e: &Element, h: Vec2, pad: f32) -> Vec<(Handle, Pos2)> {
                 .collect()
         }
     }
+}
+
+// ---------- Etiquetas de figuras ----------
+
+/// Margen interior de la etiqueta respecto a la caja de la figura.
+const LABEL_PAD: f32 = 10.0;
+
+/// Ancho útil para la etiqueta: el rombo y la elipse dejan menos sitio que el rectángulo.
+fn label_wrap(s: &Shape, box_w: f32, z: f32) -> f32 {
+    let k = match s.kind {
+        ShapeKind::Diamond => 0.55,
+        ShapeKind::Ellipse => 0.72,
+        _ => 1.0,
+    };
+    (box_w * k - 2.0 * LABEL_PAD * z).max(20.0 * z)
+}
+
+fn label_color(s: &Shape) -> Color32 {
+    rough::rgba(s.style.stroke, s.style.opacity)
+}
+
+/// Etiqueta centrada; `box_w` es el ancho de la figura en pantalla.
+fn label_job(text: &str, s: &Shape, box_w: f32, z: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        font(TEXT_SIZE * z, W::Medium),
+        label_color(s),
+        label_wrap(s, box_w, z),
+    );
+    job.halign = egui::Align::Center;
+    job
 }
 
 // ---------- Conectores ----------
@@ -1441,6 +1472,25 @@ impl TwoNote {
             .or(self.active_block.filter(|id| is_art(*id)))
     }
 
+    /// Figura cerrada (la de más arriba) que contiene `p`, aunque no tenga relleno.
+    fn label_target(&self, p: Pos2) -> Option<u64> {
+        self.page()
+            .elements
+            .iter()
+            .rev()
+            .find(|e| matches!(&e.body, Body::Shape(s) if !s.kind.is_linear() && rough::contains(s, p)))
+            .map(|e| e.id)
+    }
+
+    /// Empieza a escribir la etiqueta de una figura, con el cursor al final.
+    fn edit_label(&mut self, ctx: &egui::Context, id: u64) {
+        let end = match self.page().elements.iter().find(|e| e.id == id) {
+            Some(Element { body: Body::Shape(s), .. }) => s.label.chars().count(),
+            _ => return,
+        };
+        self.begin_edit(ctx, id, end);
+    }
+
     /// Elemento (el de más arriba) al que se pegaría un conector soltado en `p`.
     fn bind_target(&self, p: Pos2, exclude: u64) -> Option<u64> {
         let tol = 6.0 / self.cv.zoom;
@@ -1557,6 +1607,7 @@ impl TwoNote {
             bind_a: Some(from),
             bind_b: None,
             route: Vec::new(),
+            label: String::new(),
         };
         self.page_mut().elements.push(Element {
             id,
@@ -1926,7 +1977,15 @@ impl TwoNote {
                         color,
                         width,
                     } => paint_ink(&painter, points, *color, *width, ts),
-                    Body::Shape(s) => rough::paint_shape(&painter, s, ts),
+                    Body::Shape(s) => {
+                        rough::paint_shape(&painter, s, ts);
+                        if !s.label.is_empty() && Some(e.id) != editing {
+                            let r = ts * e.bbox(Vec2::ZERO);
+                            let galley = ui.fonts_mut(|f| f.layout_job(label_job(&s.label, s, r.width(), z)));
+                            let pos = r.center() - galley.rect.center().to_vec2();
+                            painter.galley(pos, galley, label_color(s));
+                        }
+                    }
                     Body::Section { .. } => {}
                 }
             }
@@ -1941,7 +2000,7 @@ impl TwoNote {
         self.page()
             .elements
             .iter()
-            .filter(|e| e.is_editable())
+            .filter(|e| e.is_editable() || e.is_labelable())
             .map(|e| e.id)
             .find(|id| self.focus_block == Some(*id) || ctx.memory(|m| m.has_focus(te_id(*id))))
     }
@@ -2253,6 +2312,11 @@ impl TwoNote {
                 {
                     self.edit_at(ctx, id, l)
                 }
+                // Doble clic dentro de una figura cerrada: escribir su etiqueta.
+                _ if self.label_target(l).is_some() => {
+                    let id = self.label_target(l).unwrap_or_default();
+                    self.edit_label(ctx, id);
+                }
                 None => self.create_text(ctx, l),
                 _ => {}
             }
@@ -2407,6 +2471,7 @@ impl TwoNote {
                     bind_a,
                     bind_b: None,
                     route: Vec::new(),
+                    label: String::new(),
                 };
                 self.page_mut().elements.push(Element {
                     id,
@@ -2765,6 +2830,10 @@ impl TwoNote {
             self.artistic_editor(ui, ctx, id, size);
             return;
         }
+        if self.page().elements.iter().any(|e| e.id == id && e.is_labelable()) {
+            self.label_editor(ui, ctx, id);
+            return;
+        }
         let tid = te_id(id);
         let has_focus = ctx.memory(|m| m.has_focus(tid));
         if has_focus {
@@ -2864,6 +2933,62 @@ impl TwoNote {
             self.active_block = None;
             self.cv.selection.retain(|s| *s != id);
             self.dirty = true;
+        }
+    }
+
+    /// Editor de la etiqueta de una figura: centrado dentro de ella, con su color.
+    fn label_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: u64) {
+        let tid = te_id(id);
+        if ctx.memory(|m| m.has_focus(tid)) {
+            self.active_block = Some(id);
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                ctx.memory_mut(|m| m.surrender_focus(tid));
+                self.cv.selection = vec![id];
+            }
+        }
+        let focus_now = self.focus_block == Some(id);
+        let (ts, z) = (self.cv.ts(), self.cv.zoom);
+        let prev_h = self.cv.text_h.get(&id).map_or(TEXT_SIZE * 1.4, |v| v.y);
+        let Some(e) = self.page_mut().get_mut(id) else {
+            return;
+        };
+        let r = ts * e.bbox(Vec2::ZERO);
+        let Body::Shape(s) = &mut e.body else {
+            return;
+        };
+        let wrap = label_wrap(s, r.width(), z);
+        let col = label_color(s);
+        let style = s.clone();
+        // Centrado en vertical con el alto del fotograma anterior.
+        let h = prev_h * z;
+        let max_rect = Rect::from_center_size(r.center(), vec2(wrap, h.max(TEXT_SIZE * z * 1.4)));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_rect));
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+            ui.fonts_mut(|f| f.layout_job(label_job(buf.as_str(), &style, r.width(), z)))
+        };
+        let out = egui::TextEdit::multiline(&mut s.label)
+            .id(tid)
+            .frame(egui::Frame::NONE)
+            .font(font(TEXT_SIZE * z, W::Medium))
+            .text_color(col)
+            .align(egui::Align2::CENTER_CENTER)
+            .desired_width(wrap)
+            .desired_rows(1)
+            .lock_focus(true)
+            .clip_text(false)
+            .layouter(&mut layouter)
+            .show(&mut child);
+        let resp = out.response;
+        self.cv.text_h.insert(id, out.galley.size() / z);
+        if resp.changed() {
+            self.dirty = true;
+        }
+        if focus_now {
+            resp.request_focus();
+            self.focus_block = None;
+        }
+        if resp.lost_focus() {
+            self.active_block = None;
         }
     }
 
@@ -3248,6 +3373,9 @@ impl TwoNote {
                     {
                         let end = text.chars().count();
                         self.begin_edit(ctx, id, end);
+                    } else if self.page().elements.iter().any(|e| e.id == id && e.is_labelable()) {
+                        // Enter sobre una figura seleccionada: escribir su etiqueta.
+                        self.edit_label(ctx, id);
                     }
                 }
             }

@@ -140,6 +140,10 @@ pub struct Shape {
     /// Ruta ortogonal recalculada para conectores enlazados (incluye los dos extremos).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route: Vec<[f32; 2]>,
+    /// Texto escrito dentro de una figura cerrada (doble clic). Va con la figura al moverla,
+    /// redimensionarla, copiarla o borrarla.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 // ---------- Elementos ----------
@@ -234,6 +238,11 @@ impl Element {
     }
 
     /// Elementos que se editan escribiendo (texto normal y artístico).
+    /// Figura cerrada que admite una etiqueta de texto dentro.
+    pub fn is_labelable(&self) -> bool {
+        matches!(&self.body, Body::Shape(s) if !s.kind.is_linear())
+    }
+
     pub fn is_editable(&self) -> bool {
         self.is_text() || self.is_artistic()
     }
@@ -448,6 +457,7 @@ impl Page {
         self.elements.iter().filter_map(|e| match &e.body {
             Body::Text { text, .. } | Body::Artistic { text, .. } => Some(text.as_str()),
             Body::Spec { markdown, .. } => Some(markdown.as_str()),
+            Body::Shape(s) if !s.label.is_empty() => Some(s.label.as_str()),
             _ => None,
         })
     }
@@ -584,6 +594,7 @@ mod tests {
                 bind_a: None,
                 bind_b: None,
                 route: Vec::new(),
+                label: String::new(),
             }),
         };
         e.map_box(
@@ -594,6 +605,22 @@ mod tests {
             e.bbox(Vec2::ZERO),
             Rect::from_min_max(pos2(5.0, 5.0), pos2(25.0, 15.0))
         );
+    }
+
+    #[test]
+    fn shape_label_travels_with_shape() {
+        let json = r#"{"id":3,"body":{"type":"shape","kind":"rectangle","a":[0,0],"b":[100,50],
+            "style":{"stroke":[0,0,0,255],"background":null,"fill":"hachure","width":2,"dash":"solid","rough":1,"opacity":100},
+            "seed":1}}"#;
+        let mut e: Element = serde_json::from_str(json).unwrap();
+        assert!(e.is_labelable());
+        if let Body::Shape(s) = &mut e.body {
+            assert!(s.label.is_empty());
+            s.label = "Inicio".into();
+        }
+        e.translate(vec2(10.0, 10.0));
+        let back: Element = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert!(matches!(&back.body, Body::Shape(s) if s.label == "Inicio" && s.a == [10.0, 10.0]));
     }
 
     #[test]
