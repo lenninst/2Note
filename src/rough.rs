@@ -418,6 +418,68 @@ pub fn path_midpoint(s: &Shape) -> Pos2 {
     pts[pts.len() - 1]
 }
 
+/// Tramo `[t0, t1]` (de 0 a 1) del segmento `p→q` que queda dentro de `r` (Liang–Barsky).
+fn clip_segment(p: Pos2, q: Pos2, r: Rect) -> Option<(f32, f32)> {
+    let d = q - p;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (pk, qk) in [(-d.x, p.x - r.min.x), (d.x, r.max.x - p.x), (-d.y, p.y - r.min.y), (d.y, r.max.y - p.y)] {
+        if pk.abs() < 1e-9 {
+            if qk < 0.0 {
+                return None;
+            }
+        } else {
+            let t = qk / pk;
+            if pk < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+        }
+    }
+    (t0 < t1).then_some((t0, t1))
+}
+
+/// Parte una polilínea quitando lo que cae dentro de `hole`.
+pub fn cut_path(pts: &[Pos2], hole: Rect) -> Vec<Vec<Pos2>> {
+    let mut out = Vec::new();
+    let mut cur: Vec<Pos2> = Vec::new();
+    for w in pts.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        match clip_segment(p, q, hole) {
+            None => {
+                if cur.is_empty() {
+                    cur.push(p);
+                }
+                cur.push(q);
+            }
+            Some((t0, t1)) => {
+                if t0 > 0.0 {
+                    if cur.is_empty() {
+                        cur.push(p);
+                    }
+                    cur.push(p + d_at(p, q, t0));
+                }
+                if cur.len() >= 2 {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                if t1 < 1.0 {
+                    cur = vec![p + d_at(p, q, t1), q];
+                }
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+fn d_at(p: Pos2, q: Pos2, t: f32) -> Vec2 {
+    (q - p) * t
+}
+
 /// Radio de las esquinas de los conectores en ángulo recto.
 const CORNER_RADIUS: f32 = 12.0;
 
@@ -452,8 +514,10 @@ pub fn rounded_path(pts: &[Pos2], radius: f32) -> Vec<Pos2> {
 }
 
 /// Pinta una figura; `ts` lleva de coordenadas de página a pantalla (desplazamiento y zoom).
-pub fn paint_shape(painter: &Painter, s: &Shape, ts: TSTransform) {
-    let mut shapes = shape_outline(s);
+/// `hole` (en coordenadas de página) es la zona del texto de una flecha o línea: el trazo se
+/// interrumpe ahí para que la línea no pase por encima del texto.
+pub fn paint_shape(painter: &Painter, s: &Shape, ts: TSTransform, hole: Option<Rect>) {
+    let mut shapes = shape_outline(s, hole);
     for sh in &mut shapes {
         sh.transform(ts);
     }
@@ -461,7 +525,7 @@ pub fn paint_shape(painter: &Painter, s: &Shape, ts: TSTransform) {
 }
 
 /// Formas de una figura en coordenadas de página.
-fn shape_outline(s: &Shape) -> Vec<EShape> {
+fn shape_outline(s: &Shape, hole: Option<Rect>) -> Vec<EShape> {
     let mut out = Vec::new();
     let st = s.style;
     let a = pos2(s.a[0], s.a[1]);
@@ -551,6 +615,9 @@ fn shape_outline(s: &Shape) -> Vec<EShape> {
                 }
             }
         }
+    }
+    if let (Some(hole), true) = (hole, s.kind.is_linear()) {
+        paths = paths.iter().flat_map(|p| cut_path(p, hole)).collect();
     }
     for path in paths {
         stroke_path(&mut out, path, stroke, st.dash);
@@ -651,9 +718,23 @@ mod tests {
     }
 
     #[test]
+    fn line_is_cut_around_the_label() {
+        let hole = Rect::from_center_size(pos2(50.0, 0.0), vec2(20.0, 10.0));
+        let parts = cut_path(&[pos2(0.0, 0.0), pos2(100.0, 0.0)], hole);
+        let expected = [[pos2(0.0, 0.0), pos2(40.0, 0.0)], [pos2(60.0, 0.0), pos2(100.0, 0.0)]];
+        assert_eq!(parts.len(), 2);
+        for (part, exp) in parts.iter().zip(expected) {
+            assert!(part.len() == 2 && part.iter().zip(exp).all(|(a, b)| a.distance(b) < 1e-3), "{parts:?}");
+        }
+        // Un trazo que no toca el hueco queda igual.
+        let far = cut_path(&[pos2(0.0, 30.0), pos2(100.0, 30.0)], hole);
+        assert_eq!(far, vec![vec![pos2(0.0, 30.0), pos2(100.0, 30.0)]]);
+    }
+
+    #[test]
     fn loose_hand_drawn_arrow_draws_its_line() {
         // Antes, una flecha suelta con estilo «a mano» solo pintaba la punta.
-        let shapes = shape_outline(&arrow(1, Vec::new()));
+        let shapes = shape_outline(&arrow(1, Vec::new()), None);
         assert!(shapes.len() >= 2, "{} formas", shapes.len());
     }
 

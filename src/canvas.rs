@@ -1110,6 +1110,8 @@ fn label_wrap(s: &Shape, box_w: f32, z: f32) -> f32 {
 
 /// Ancho máximo del texto de una flecha o línea (a 100 %).
 const LINE_LABEL_WIDTH: f32 = 200.0;
+/// Separación entre el texto de una flecha y los extremos cortados de la línea.
+const LINE_LABEL_GAP: Vec2 = vec2(6.0, 3.0);
 
 /// Centro (en pantalla) y ancho de caja de la etiqueta de una figura: el centro de la caja en
 /// figuras cerradas, y la mitad del recorrido en flechas y líneas.
@@ -2403,11 +2405,28 @@ impl TwoNote {
                         width,
                     } => paint_ink(&painter, points, *color, *width, ts),
                     Body::Shape(s) => {
-                        rough::paint_shape(&painter, s, ts);
-                        if !s.label.is_empty() && Some(e.id) != editing {
+                        let editing_label = Some(e.id) == editing;
+                        let label = (!s.label.is_empty() && !editing_label).then(|| {
                             let (center, box_w) = label_anchor(e, s, ts, z);
                             let galley = ui.fonts_mut(|f| f.layout_job(label_job(&s.label, s, box_w, z)));
-                            let pos = center - galley.rect.center().to_vec2();
+                            (center - galley.rect.center().to_vec2(), galley)
+                        });
+                        // En flechas y líneas el trazo se corta alrededor del texto (centrado a
+                        // mitad del recorrido). Mientras se edita, se usa el tamaño del editor.
+                        let hole = if s.kind.is_linear() {
+                            let size = match &label {
+                                Some((_, g)) => Some(g.size() / z),
+                                None if editing_label => cv.text_h.get(&e.id).copied(),
+                                None => None,
+                            };
+                            size.map(|sz| {
+                                Rect::from_center_size(rough::path_midpoint(s), sz.max(vec2(8.0, TEXT_SIZE)) + LINE_LABEL_GAP * 2.0)
+                            })
+                        } else {
+                            None
+                        };
+                        rough::paint_shape(&painter, s, ts, hole);
+                        if let Some((pos, galley)) = label {
                             painter.galley(pos, galley, label_color(s));
                         }
                     }
