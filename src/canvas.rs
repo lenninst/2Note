@@ -798,12 +798,12 @@ fn spec_status_rect(card: Rect, z: f32) -> Rect {
     )
 }
 
-/// Modo que muestra la barra de estado y su color (Catppuccin Latte).
+/// Modo que muestra la barra de estado y su color (colores del sistema de Apple).
 fn spec_mode(vim: bool, insert: bool) -> (&'static str, Color32) {
     match (vim, insert) {
-        (true, true) => ("INSERT", Color32::from_rgb(0x40, 0xa0, 0x2b)),
-        (true, false) => ("NORMAL", Color32::from_rgb(0x1e, 0x66, 0xf5)),
-        (false, _) => ("EDIT", Color32::from_rgb(0x88, 0x39, 0xef)),
+        (true, true) => ("INSERT", Color32::from_rgb(52, 199, 89)),
+        (true, false) => ("NORMAL", ACCENT),
+        (false, _) => ("EDIT", Color32::from_rgb(175, 82, 222)),
     }
 }
 
@@ -828,9 +828,10 @@ fn paint_statusline(
     progress: f32,
     z: f32,
 ) -> Rect {
-    let bg = Color32::from_rgb(0xf3, 0xf4, 0xf6);
-    let fg = Color32::from_rgb(0x5c, 0x5f, 0x77); // Latte Subtext1
-    let dim = Color32::from_rgb(0x9c, 0xa0, 0xb0); // Latte Overlay0
+    // Colores del sistema de Apple: systemGray6 de fondo, etiquetas secundaria y terciaria.
+    let bg = Color32::from_rgb(242, 242, 247);
+    let fg = SECONDARY;
+    let dim = TERTIARY;
     let mono = egui::FontId::monospace(10.5 * z);
     let radius = 4.0 * z;
     let pad = 8.0 * z;
@@ -876,36 +877,32 @@ fn paint_statusline(
     block
 }
 
-/// Botón principal al estilo de Linear: compacto, índigo, radio 6, texto medio de 13 px y el
-/// atajo como pista atenuada. Sin icono.
+/// Botón predeterminado al estilo de macOS (Apple HIG): relleno del color de acento del sistema,
+/// texto blanco de 13 pt, esquinas de 6 px, brillo superior sutil y sombra fina. Sin icono ni atajo
+/// visible (los botones de Apple no muestran atajos; va en la ayuda).
 fn save_button(ui: &mut egui::Ui, z: f32) -> Response {
-    let indigo = Color32::from_rgb(0x5e, 0x6a, 0xd2);
-    let label_font = font(13.0 * z, W::Medium);
-    let hint_font = font(11.5 * z, W::Medium);
-    let p = ui.painter();
-    let label = p.layout_no_wrap("Guardar".to_owned(), label_font, Color32::WHITE);
-    let hint = p.layout_no_wrap("Ctrl S".to_owned(), hint_font, Color32::from_white_alpha(150));
-    let (px, gap) = (12.0 * z, 8.0 * z);
-    let size = vec2(px + label.size().x + gap + hint.size().x + px, 28.0 * z);
+    let label = ui.painter().layout_no_wrap("Guardar".to_owned(), font(13.0 * z, W::Medium), Color32::WHITE);
+    let size = vec2((label.size().x + 28.0 * z).max(76.0 * z), 28.0 * z);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let fill = if resp.is_pointer_button_down_on() {
-        Color32::from_rgb(0x52, 0x5d, 0xc4)
+        Color32::from_rgb(0, 100, 220)
     } else if resp.hovered() {
-        Color32::from_rgb(0x6e, 0x79, 0xd6)
+        Color32::from_rgb(26, 138, 255)
     } else {
-        indigo
+        ACCENT
     };
     let radius = 6.0 * z;
     let p = ui.painter();
-    // Sombra corta y borde interior claro, como los botones de Linear.
-    p.rect_filled(rect.translate(vec2(0.0, 1.0 * z)), radius, Color32::from_black_alpha(28));
+    p.rect_filled(rect.translate(vec2(0.0, 0.5 * z)), radius, Color32::from_black_alpha(36));
     p.rect_filled(rect, radius, fill);
-    p.rect_stroke(rect, radius, egui::Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
-    let y = rect.center().y;
-    let label_pos = pos2(rect.left() + px, y - label.size().y / 2.0);
-    let hint_pos = pos2(label_pos.x + label.size().x + gap, y - hint.size().y / 2.0);
-    p.galley(label_pos, label, Color32::WHITE);
-    p.galley(hint_pos, hint, Color32::from_white_alpha(150));
+    // Brillo superior: la mitad de arriba un poco más clara, como los botones de macOS.
+    let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.center().y));
+    p.rect_filled(
+        top,
+        egui::CornerRadius { nw: radius as u8, ne: radius as u8, sw: 0, se: 0 },
+        Color32::from_white_alpha(14),
+    );
+    p.galley(rect.center() - label.size() / 2.0, label, Color32::WHITE);
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("Guardar y cerrar · Ctrl+S guarda sin cerrar")
 }
@@ -2156,7 +2153,7 @@ impl TwoNote {
                             let (mode, mode_color) = if *vim_mode {
                                 spec_mode(true, false)
                             } else {
-                                ("VIEW", Color32::from_rgb(0x7c, 0x7f, 0x93))
+                                ("VIEW", Color32::from_rgb(142, 142, 147))
                             };
                             let lines = markdown.split('\n').count();
                             paint_statusline(&painter, bar, mode, mode_color, title, &format!("{lines}L"), 0.0, z);
