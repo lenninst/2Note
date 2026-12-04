@@ -790,6 +790,14 @@ fn append_spec_inline(
 /// Alto de la barra de estado del spec (a 100 %).
 const SPEC_STATUS_H: f32 = 22.0;
 
+/// Rectángulo (en pantalla) de la lualine: pegada al borde inferior del cuadro de spec `card`.
+fn spec_status_rect(card: Rect, z: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(card.left() + 12.0 * z, card.bottom() - (SPEC_STATUS_H + 10.0) * z),
+        pos2(card.right() - 12.0 * z, card.bottom() - 10.0 * z),
+    )
+}
+
 /// Modo que muestra la barra de estado y su color (Catppuccin Latte).
 fn spec_mode(vim: bool, insert: bool) -> (&'static str, Color32) {
     match (vim, insert) {
@@ -808,7 +816,15 @@ fn spec_position(text: &str, cursor: usize) -> String {
 }
 
 /// Barra de estado al estilo lualine: modo en un bloque de color con punta, título y posición.
-fn paint_statusline(p: &egui::Painter, bar: Rect, mode: &str, mode_color: Color32, title: &str, position: &str, z: f32) {
+fn paint_statusline(
+    p: &egui::Painter,
+    bar: Rect,
+    mode: &str,
+    mode_color: Color32,
+    title: &str,
+    position: &str,
+    z: f32,
+) -> Rect {
     let h = bar.height();
     let radius = h / 2.0;
     let surface = Color32::from_rgb(0xe6, 0xe9, 0xef); // Latte Surface0 aclarado
@@ -850,14 +866,16 @@ fn paint_statusline(p: &egui::Painter, bar: Rect, mode: &str, mode_color: Color3
         egui::Stroke::NONE,
     ));
     p.text(pos_block.center(), egui::Align2::CENTER_CENTER, position, small, Color32::WHITE);
+    block
 }
 
 /// Botón «Guardar» en forma de píldora, con una marca de verificación dibujada (sin disquete).
-fn save_button(ui: &mut egui::Ui) -> Response {
+fn save_button(ui: &mut egui::Ui, z: f32) -> Response {
     let label = "Guardar";
-    let f = font(12.5, W::Semibold);
+    let f = font(12.5 * z, W::Semibold);
     let text_w = ui.painter().layout_no_wrap(label.to_owned(), f.clone(), Color32::WHITE).size().x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 46.0, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 46.0 * z, 28.0 * z), Sense::click());
+    let radius = 14.0 * z;
     let hot = resp.hovered();
     let base = Color32::from_rgb(0x1e, 0x66, 0xf5);
     let fill = if resp.is_pointer_button_down_on() {
@@ -869,15 +887,15 @@ fn save_button(ui: &mut egui::Ui) -> Response {
     };
     let p = ui.painter();
     if hot {
-        p.rect_filled(rect.translate(vec2(0.0, 2.0)), 14.0, base.gamma_multiply(0.25));
+        p.rect_filled(rect.translate(vec2(0.0, 2.0 * z)), radius, base.gamma_multiply(0.25));
     }
-    p.rect_filled(rect, 14.0, fill);
+    p.rect_filled(rect, radius, fill);
     // Marca de verificación dentro de un círculo claro.
-    let c = pos2(rect.left() + 16.0, rect.center().y);
-    p.circle_filled(c, 7.5, Color32::from_white_alpha(60));
-    let st = egui::Stroke::new(1.8, Color32::WHITE);
-    p.add(egui::Shape::line(vec![c + vec2(-3.4, 0.2), c + vec2(-1.0, 2.6), c + vec2(3.6, -2.4)], st));
-    p.text(pos2(rect.left() + 29.0, rect.center().y), egui::Align2::LEFT_CENTER, label, f, Color32::WHITE);
+    let c = pos2(rect.left() + 16.0 * z, rect.center().y);
+    p.circle_filled(c, 7.5 * z, Color32::from_white_alpha(60));
+    let st = egui::Stroke::new(1.8 * z, Color32::WHITE);
+    p.add(egui::Shape::line(vec![c + vec2(-3.4, 0.2) * z, c + vec2(-1.0, 2.6) * z, c + vec2(3.6, -2.4) * z], st));
+    p.text(pos2(rect.left() + 29.0 * z, rect.center().y), egui::Align2::LEFT_CENTER, label, f, Color32::WHITE);
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("Guardar y cerrar — Ctrl+S guarda sin cerrar")
 }
@@ -2114,10 +2132,7 @@ impl TwoNote {
                             painter
                                 .with_clip_rect(doc_clip.intersect(painter.clip_rect()))
                                 .galley(r.min + vec2(22.0, 74.0) * z, galley, LABEL);
-                            let bar = Rect::from_min_max(
-                                pos2(r.left() + 12.0 * z, r.bottom() - (SPEC_STATUS_H + 10.0) * z),
-                                pos2(r.right() - 12.0 * z, r.bottom() - 10.0 * z),
-                            );
+                            let bar = spec_status_rect(r, z);
                             let (mode, mode_color) = spec_mode(*vim_mode, false);
                             let lines = markdown.split('\n').count();
                             paint_statusline(&painter, bar, mode, mode_color, title, &format!("{lines} líneas"), z);
@@ -2189,90 +2204,122 @@ impl TwoNote {
         let (mut close, mut title_changed, mut source_changed, mut settings_changed) =
             (false, false, false, false);
         let mut focus = self.cv.spec_focus_pending;
-        // El texto del editor escala con el zoom igual que el documento; los controles
-        // (Cerrar, Ajustes) mantienen su tamaño de interfaz.
-        let width = (screen_size.x - 36.0 * z).max(120.0);
-        // Se reserva sitio abajo para la barra de estado.
-        let height = (screen_size.y - 145.0 * z - SPEC_STATUS_H * z).max(60.0);
+        let save = save_shortcut;
         let (mode, mode_color) = spec_mode(vim_mode, self.cv.spec_vim_insert);
         let cursor = spec_cursor(ctx, spec_source_id(id));
-        let mut save = false;
         // Sin modo vim, Esc no hace nada (no cierra ni quita el foco): el editor se cierra con Guardar.
         if !vim_mode && ctx.memory(|m| m.has_focus(spec_source_id(id))) {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
+
+        // Todo se coloca respecto al cuadro en pantalla y escala con el zoom, así nada se sale:
+        // cabecera (título + Guardar), texto en medio y la lualine pegada al borde inferior.
+        let card = Rect::from_min_size(at, screen_size);
+        let clip = card.intersect(ctx.content_rect());
         let source_id = spec_source_id(id);
+
+        // Guardar, arriba a la derecha.
+        let save_w = egui::Area::new(egui::Id::unique(("spec_save", id)))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(pos2(card.right() - 18.0 * z, card.top() + 14.0 * z))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(clip);
+                let resp = save_button(ui, z);
+                close = resp.clicked();
+                resp.rect.width()
+            })
+            .inner;
+
+        // Título.
+        egui::Area::new(egui::Id::unique(("spec_title", id)))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(card.min + vec2(22.0, 16.0) * z)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(clip);
+                let w = (card.width() - 44.0 * z - save_w - 10.0 * z).max(40.0);
+                title_changed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut title)
+                            .font(font(20.0 * z, W::Semibold))
+                            .text_color(LABEL)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(w)
+                            .hint_text("Título del documento"),
+                    )
+                    .changed();
+            });
+
+        // Texto, entre la línea de la cabecera y la lualine.
+        let bar = spec_status_rect(card, z);
+        let body = Rect::from_min_max(
+            card.min + vec2(22.0, 70.0) * z,
+            pos2(card.right() - 16.0 * z, bar.top() - 6.0 * z),
+        );
         egui::Area::new(egui::Id::unique(("spec_editor", id)))
             .order(egui::Order::Foreground)
-            .fixed_pos(at + vec2(18.0, 10.0) * z)
+            .constrain(false)
+            .fixed_pos(body.min)
             .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.horizontal(|ui| {
-                    title_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut title)
-                                .font(font(18.0 * z, W::Semibold))
+                ui.set_clip_rect(body.intersect(clip));
+                ui.set_width(body.width());
+                egui::ScrollArea::vertical()
+                    .id_salt(("spec_scroll", id))
+                    .max_height(body.height().max(10.0))
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        let mut layouter =
+                            |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                                let mut job = spec_edit_job(text.as_str(), wrap_width / z);
+                                scale_job(&mut job, z);
+                                job.wrap.max_width = wrap_width;
+                                ui.fonts_mut(|fonts| fonts.layout_job(job))
+                            };
+                        let response = ui.add(
+                            egui::TextEdit::multiline(&mut markdown)
+                                .id(source_id)
+                                .font(font(14.0 * z, W::Regular))
+                                .text_color(LABEL)
                                 .frame(egui::Frame::NONE)
-                                .hint_text("Título del documento"),
-                        )
-                        .changed();
-                    if vim_mode {
-                        ui.label(
-                            RichText::new(if self.cv.spec_vim_insert {
-                                "INSERT"
-                            } else {
-                                "NORMAL"
-                            })
-                            .font(font(10.0, W::Semibold))
-                            .color(ACCENT),
+                                .desired_width(body.width() - 8.0 * z)
+                                .desired_rows(1)
+                                .layouter(&mut layouter),
                         );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = save_button(ui).clicked();
+                        source_changed = response.changed();
+                        if focus {
+                            response.request_focus();
+                            focus = false;
+                        }
                     });
-                });
-                ui.collapsing("Ajustes", |ui| {
-                    settings_changed = ui.checkbox(&mut vim_mode, "Vim mode").changed();
-                    if vim_mode {
-                        ui.label(
-                            RichText::new(
-                                "Normal: h j k l · i/a/o: insertar · x: borrar · Esc: normal",
-                            )
-                            .font(font(10.5, W::Regular))
-                            .color(TERTIARY),
-                        );
-                    }
-                });
-                ui.separator();
-                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let mut job = spec_edit_job(text.as_str(), wrap_width / z);
-                    scale_job(&mut job, z);
-                    job.wrap.max_width = wrap_width;
-                    ui.fonts_mut(|fonts| fonts.layout_job(job))
-                };
-                let response = ui.add_sized(
-                    vec2(width, height),
-                    egui::TextEdit::multiline(&mut markdown)
-                        .id(source_id)
-                        .font(font(14.0 * z, W::Regular))
-                        .text_color(LABEL)
-                        .frame(egui::Frame::NONE)
-                        .desired_width(width)
-                        .desired_rows(20)
-                        .layouter(&mut layouter),
-                );
-                source_changed = response.changed();
-                if focus {
-                    response.request_focus();
-                    focus = false;
-                }
-                // Barra de estado al estilo lualine.
-                let (bar, _) = ui.allocate_exact_size(vec2(width, SPEC_STATUS_H * z), Sense::hover());
-                paint_statusline(ui.painter(), bar, mode, mode_color, &title, &spec_position(&markdown, cursor), z);
             });
-        if save_shortcut {
-            save = true;
-        }
+
+        // Lualine en el borde inferior; un clic en el bloque del modo activa o desactiva vim.
+        egui::Area::new(egui::Id::unique(("spec_status", id)))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(bar.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(clip);
+                let (rect, resp) = ui.allocate_exact_size(bar.size(), Sense::click());
+                let position = spec_position(&markdown, cursor);
+                let block = paint_statusline(ui.painter(), rect, mode, mode_color, &title, &position, z);
+                let on_block = resp.hover_pos().is_some_and(|p| block.contains(p));
+                let tip = if vim_mode { "Desactivar modo vim" } else { "Activar modo vim" };
+                if on_block {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let clicked = resp.clicked();
+                if on_block {
+                    resp.on_hover_text(tip);
+                }
+                if clicked && on_block {
+                    vim_mode = !vim_mode;
+                    settings_changed = true;
+                    focus = true;
+                }
+            });
         self.cv.spec_focus_pending = focus;
         if settings_changed {
             self.cv.spec_vim_insert = false;
@@ -4982,6 +5029,16 @@ mod tests {
                 let mid = w[0] + (w[1] - w[0]) / 2.0;
                 assert!(!r.shrink(1.0).contains(mid), "{route:?}");
             }
+        }
+    }
+
+    #[test]
+    fn spec_statusline_stays_inside_card_at_any_zoom() {
+        for z in [ZOOM_MIN, 0.5, 1.0, 2.0, ZOOM_MAX] {
+            let card = TSTransform::new(vec2(30.0, 40.0), z) * Rect::from_min_size(pos2(10.0, 20.0), vec2(520.0, 620.0));
+            let bar = spec_status_rect(card, z);
+            assert!(card.contains_rect(bar), "zoom {z}");
+            assert!((card.bottom() - bar.bottom() - 10.0 * z).abs() < 1e-3, "pegada al borde, zoom {z}");
         }
     }
 
